@@ -11,6 +11,9 @@ FROM node:20-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 
+# Install ffmpeg for local LAN CCTV clip extraction (CAMERA_CLIP)
+RUN apk add --no-cache ffmpeg
+
 COPY package*.json ./
 RUN npm ci --omit=dev
 

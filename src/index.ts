@@ -1,27 +1,32 @@
-// /src/index.ts
+#!/usr/bin/env node
+// src/index.ts
 import { loadConfig } from './config.js';
+import { logger } from './logger.js';
 import { startRelayStream } from './sse.js';
-
-console.log('====================================================');
-console.log('      Cloudzillion Hardware Relay (cz-relay)        ');
-console.log('====================================================');
 
 const config = loadConfig();
 
-const printerTarget = config.printerPort 
-    ? `${config.printerIp}:${config.printerPort}` 
-    : `${config.printerIp}`;
+const printerMode = config.fallbackPrinterIp
+    ? `Dynamic (fallback: ${config.fallbackPrinterIp}${config.fallbackPrinterPort ? `:${config.fallbackPrinterPort}` : ':9100'})`
+    : 'Dynamic (managed by Cloudzillion dashboard)';
 
-console.log(`[CZ-Relay] Version:       v${config.version}`);
-console.log(`[CZ-Relay] Target Server: ${config.serverUrl}`);
-console.log(`[CZ-Relay] Station ID:    ${config.stationId}`);
-console.log(`[CZ-Relay] Local Printer: ${printerTarget}`);
-console.log('====================================================');
+console.log('==========================================================');
+console.log('     Cloudzillion Hardware Relay (cloudzillion-relay)     ');
+console.log('==========================================================');
+console.log(`[Cloudzillion-Relay] Version:      v${config.version}`);
+console.log(`[Cloudzillion-Relay] Platform:     ${config.platform}/${config.arch}`);
+console.log(`[Cloudzillion-Relay] Backend API:  ${config.serverUrl}`);
+console.log(`[Cloudzillion-Relay] Station ID:   ${config.stationId}`);
+console.log(`[Cloudzillion-Relay] Printers:     ${printerMode}`);
+console.log(`[Cloudzillion-Relay] Capabilities: ${config.capabilities.join(', ')}`);
+console.log(`[Cloudzillion-Relay] ffmpeg:       ${config.hasFfmpeg ? 'available' : 'not found (camera.clip disabled)'}`);
+console.log(`[Cloudzillion-Relay] Log Level:    ${config.logLevel}`);
+console.log('==========================================================');
 
 const stopStream = startRelayStream(config);
 
-function handleShutdown(signal: string) {
-    console.log(`\n[CZ-Relay] Received ${signal}. Shutting down cleanly...`);
+function handleShutdown(signal: string): void {
+    logger.info(`Received ${signal}. Shutting down cleanly...`);
     stopStream();
     process.exit(0);
 }
@@ -30,5 +35,5 @@ process.on('SIGINT', () => handleShutdown('SIGINT'));
 process.on('SIGTERM', () => handleShutdown('SIGTERM'));
 
 process.on('unhandledRejection', (reason) => {
-    console.error('[CZ-Relay] Unhandled rejection:', reason);
+    logger.error(`Unhandled rejection: ${String(reason)}`);
 });

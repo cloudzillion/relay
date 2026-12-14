@@ -1,55 +1,48 @@
-// /src/sse.ts
-
+// src/sse.ts
 import EventSource from 'eventsource';
+import { sendAck } from './ack.js';
 import type { RelayConfig } from './config.js';
-import { spoolRawBytes } from './printer.js';
+import { JobDeduplicator } from './dedupe.js';
+import { CAPABILITY_HANDLERS, JOB_EVENT_NAMES, isJobEventType } from './handlers/index.js';
+import { BoundedAsyncQueue, type JobEventType, type RelayJobContext } from './handlers/types.js';
+import { clearLiveStatus, getTimestamp, logger } from './logger.js';
+import { PrinterQueueManager } from './printer.js';
+import { PrinterRegistry, type StationConfigPayload } from './registry.js';
 
-// NOTE: Using generic byte spooler supporting TM-U220 ESC/POS & ZPL
+export type { PrintJobData } from './handlers/print.js';
 
-export type PrintJobData = {
-    pieceId: string;
-    orderNumber?: string;
-    tagBarcode: string;
-    pieceNumber?: number;
-    totalPieces?: number;
-    garmentLabel?: string;
-    customerName?: string;
-    dueDateIso?: string;
-    zplCommand?: string;
-    rawCommand?: string;
-};
+const CONFIG_EVENT_NAMES = [
+    'CONNECTED',
+    'STATION_CONFIG',
+    'CONFIG_UPDATE',
+    'PRINTER_CONFIG',
+    'PRINTERS_SYNC',
+] as const;
 
-export type PrintPayload = {
-    event?: string;
-    data: PrintJobData;
-};
-
-// Formats timestamp as: 2026-10-01 17:36:58
-function getTimestamp(): string {
-    const now = new Date();
-    const pad = (n: number) => n.toString().padStart(2, '0');
-    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
-}
-
-// Clears in-place status line so standard logs print on a clean line
-function clearLiveStatus(): void {
-    if (process.stdout.isTTY) {
-        process.stdout.write('\r\x1b[K');
-    }
-}
-
-function logMessage(message: string): void {
-    clearLiveStatus();
-    console.log(`[${getTimestamp()}] ${message}`);
-}
+const CONFIG_EVENT_SET = new Set<string>(CONFIG_EVENT_NAMES);
+const KEEPALIVE_EVENTS = new Set<string>(['PING', 'HEARTBEAT', 'KEEPALIVE', 'KEEP-ALIVE']);
 
 export function startRelayStream(config: RelayConfig): () => void {
     const streamUrl = `${config.serverUrl}/api/stations/${config.stationId}/stream`;
-    logMessage(`[CZ-Relay v${config.version}] Connecting to ${streamUrl}...`);
+    logger.info(`v${config.version} connecting to ${streamUrl}...`);
+
+    const registry = new PrinterRegistry(config.fallbackPrinterIp, config.fallbackPrinterPort);
+    const printerQueue = new PrinterQueueManager();
+    const mediaQueue = new BoundedAsyncQueue(config.maxConcurrentMediaJobs);
+    const deduplicator = new JobDeduplicator(500);
+
+    const jobContext: RelayJobContext = {
+        config,
+        registry,
+        printerQueue,
+        mediaQueue,
+    };
 
     let es: EventSource | null = null;
     let isTerminated = false;
     let tickerTimer: NodeJS.Timeout | null = null;
+    let reconnectTimer: NodeJS.Timeout | null = null;
+    let reconnectAttempt = 0;
 
     // Heartbeat & status tracking
     const EXPECTED_PING_INTERVAL_SEC = 45;
@@ -102,73 +95,166 @@ export function startRelayStream(config: RelayConfig): () => void {
         secondsUntilNextPing = EXPECTED_PING_INTERVAL_SEC;
     }
 
-    function handleJobExecution(data: PrintJobData) {
-        // Prioritize rawCommand (ESC/POS for TM-U220 impact printers) over zplCommand
-        const command = data.rawCommand || data.zplCommand;
+    function applyStationConfig(eventName: string, rawPayload: unknown): void {
+        if (!rawPayload || typeof rawPayload !== 'object') return;
+        const obj = rawPayload as Record<string, unknown>;
+        const candidate = (obj.data && typeof obj.data === 'object' ? obj.data : obj) as StationConfigPayload;
+        const active = registry.applyConfigUpdate(candidate);
 
-        if (!command) {
-            logMessage(
-                `[CZ-Relay] Received PRINT_JOB without print payload for piece: ${data.pieceId}`,
-            );
+        if (active.length > 0) {
+            const summary = active
+                .map((p) => {
+                    const tag = p.lane || p.name || p.printerId || 'default';
+                    return `${tag} -> ${p.host}:${p.port} [${p.protocol}]`;
+                })
+                .join(', ');
+            logger.info(`Live station printer config synced via ${eventName} (${active.length}): ${summary}`);
+        } else {
+            logger.debug(`Received ${eventName} event without printer entries.`);
+        }
+    }
+
+    function dispatchJob(eventType: JobEventType, rawPayload: unknown): void {
+        if (!rawPayload || typeof rawPayload !== 'object') {
+            logger.warn(`Ignoring ${eventType} with non-object payload.`);
             return;
         }
 
-        const { pieceId, tagBarcode, garmentLabel } = data;
-        const labelInfo = garmentLabel ? ` (${garmentLabel})` : '';
-        logMessage(`[CZ-Relay] Incoming job -> ${tagBarcode}${labelInfo}`);
+        const data = rawPayload as Record<string, unknown>;
+        const jobId = typeof data.jobId === 'string' && data.jobId.trim() ? data.jobId.trim() : undefined;
 
-        // Asynchronously print and ACK back to the central gateway
+        if (jobId && deduplicator.isDuplicateAndRecord(jobId)) {
+            logger.info(`Skipping duplicate ${eventType} [jobId=${jobId}] (already processed).`);
+            return;
+        }
+
+        const handler = CAPABILITY_HANDLERS[eventType];
         void (async () => {
-            // Port defaults to 9100 inside spoolRawBytes if undefined
-            const result = await spoolRawBytes(
-                config.printerIp,
-                config.printerPort,
-                command,
-            );
-
-            if (result.success) {
-                logMessage(
-                    `[CZ-Relay] ✓ Printed: ${tagBarcode}. Sending ACK to cloud...`,
-                );
-                await sendJobStatus(config, pieceId, true);
-            } else {
-                logMessage(
-                    `[CZ-Relay] ✗ Print Failed for ${tagBarcode}: ${result.error}`,
-                );
-                await sendJobStatus(config, pieceId, false, result.error);
+            try {
+                const ack = await handler(eventType, data, jobContext);
+                await sendAck(config, ack);
+            } catch (err: unknown) {
+                const message = err instanceof Error ? err.message : String(err);
+                logger.error(`Unhandled error executing ${eventType}: ${message}`);
+                await sendAck(config, {
+                    jobId,
+                    pieceId: typeof data.pieceId === 'string' ? data.pieceId : undefined,
+                    status: 'FAILED',
+                    success: false,
+                    errorCode: 'HANDLER_EXCEPTION',
+                    error: message,
+                });
             }
         })();
     }
 
-    function initEventSource() {
+    function handleParsedEnvelope(parsed: Record<string, unknown>, explicitEvent?: string): void {
+        const rawEventName =
+            explicitEvent ||
+            (typeof parsed.event === 'string' ? parsed.event : undefined) ||
+            (typeof parsed.type === 'string' ? parsed.type : undefined);
+        const normalizedEvent = rawEventName ? rawEventName.trim().toUpperCase() : undefined;
+
+        if (normalizedEvent && KEEPALIVE_EVENTS.has(normalizedEvent)) {
+            resetPingCountdown();
+            return;
+        }
+
+        if (normalizedEvent && CONFIG_EVENT_SET.has(normalizedEvent)) {
+            applyStationConfig(normalizedEvent, parsed);
+            return;
+        }
+
+        const innerData =
+            parsed.data && typeof parsed.data === 'object' ? (parsed.data as Record<string, unknown>) : parsed;
+
+        if (normalizedEvent && isJobEventType(normalizedEvent)) {
+            dispatchJob(normalizedEvent, innerData);
+            return;
+        }
+
+        // Backwards-compatible fallback: direct unnamed PrintJobData payload
+        if (
+            parsed.pieceId !== undefined ||
+            parsed.zplCommand !== undefined ||
+            parsed.rawCommand !== undefined ||
+            parsed.rawBase64 !== undefined ||
+            parsed.payloadBase64 !== undefined
+        ) {
+            dispatchJob('PRINT_JOB', parsed);
+            return;
+        }
+
+        // Fallback: unnamed config snapshot containing a printers array/map
+        if (parsed.printers !== undefined) {
+            applyStationConfig('STATION_CONFIG', parsed);
+            return;
+        }
+
+        logger.debug(`Ignoring unrecognized SSE message (event=${rawEventName || 'message'}).`);
+    }
+
+    function scheduleReconnect(statusReason: string): void {
+        if (isTerminated) return;
+        if (reconnectTimer) return;
+
+        if (es) {
+            es.close();
+            es = null;
+        }
+
+        const expDelay = Math.min(
+            config.reconnectIntervalMs * Math.pow(2, Math.min(reconnectAttempt, 6)),
+            config.maxReconnectIntervalMs,
+        );
+        // Add +/- 15% jitter to prevent thundering herd reconnects
+        const jitter = Math.round(expDelay * (0.85 + Math.random() * 0.3));
+        reconnectAttempt++;
+
+        logger.warn(
+            `Connection interrupted (${statusReason}). Reconnecting in ${(jitter / 1000).toFixed(1)}s (attempt #${reconnectAttempt})...`,
+        );
+
+        reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            initEventSource();
+        }, jitter);
+    }
+
+    function initEventSource(): void {
         if (isTerminated) return;
 
         es = new EventSource(streamUrl, {
             headers: {
                 'x-station-key': config.stationKey,
                 'x-relay-version': config.version,
+                'x-relay-capabilities': config.capabilities.join(','),
+                'x-relay-platform': config.platform,
+                'x-relay-arch': config.arch,
+                'x-relay-ffmpeg': String(config.hasFfmpeg),
             },
         });
 
         es.onopen = () => {
             isConnected = true;
+            reconnectAttempt = 0;
             connectionUptimeSec = 0;
             resetPingCountdown();
-            logMessage('[CZ-Relay] Connected to stream. Ready for print jobs.');
+            logger.info('Connected to station stream. Ready for print, camera, and LAN jobs.');
             startTicker();
         };
 
-        // Inspect error status for easier troubleshooting
-        es.onerror = (err: any) => {
+        es.onerror = (err: unknown) => {
             isConnected = false;
             stopTicker();
-            const status = err?.status || err?.message || 'Socket closed';
-            logMessage(
-                `[CZ-Relay] Connection interrupted (${status}). Reconnecting in ${config.reconnectIntervalMs / 1000}s...`,
-            );
+            const errObj = err as { status?: number; message?: string } | undefined;
+            const status = errObj?.status
+                ? `HTTP ${errObj.status}`
+                : errObj?.message || 'Socket closed';
+            scheduleReconnect(status);
         };
 
-        // 1. Handle unnamed standard messages
+        // 1. Unnamed standard messages
         es.onmessage = (event) => {
             if (!event.data || event.data === ': ping' || event.data === ': keep-alive') {
                 resetPingCountdown();
@@ -176,39 +262,40 @@ export function startRelayStream(config: RelayConfig): () => void {
             }
 
             try {
-                const parsed = JSON.parse(event.data);
-
-                // Ignore pings and heartbeats
-                if (parsed.event === 'PING' || parsed.event === 'HEARTBEAT') {
-                    resetPingCountdown();
-                    return;
-                }
-
-                // If payload is wrapped in { event: 'PRINT_JOB', data: ... }
-                if (parsed.event === 'PRINT_JOB' && parsed.data) {
-                    handleJobExecution(parsed.data);
-                } else if (parsed.pieceId || parsed.zplCommand || parsed.rawCommand) {
-                    // Direct PrintJobData payload
-                    handleJobExecution(parsed as PrintJobData);
-                }
+                const parsed = JSON.parse(event.data) as Record<string, unknown>;
+                handleParsedEnvelope(parsed);
             } catch (err: unknown) {
-                logMessage(`[CZ-Relay] Error parsing incoming print job payload: ${String(err)}`);
+                logger.error(`Error parsing incoming SSE message: ${String(err)}`);
             }
         };
 
-        // 2. Explicitly bind named 'PRINT_JOB' event if dispatched via `event: PRINT_JOB`
-        es.addEventListener('PRINT_JOB', (event: any) => {
-            if (!event.data) return;
-            try {
-                const parsed = JSON.parse(event.data);
-                const jobData: PrintJobData = parsed.data || parsed;
-                handleJobExecution(jobData);
-            } catch (err: unknown) {
-                logMessage(`[CZ-Relay] Error parsing named PRINT_JOB event: ${String(err)}`);
-            }
-        });
+        // 2. Named capability job events
+        for (const eventName of JOB_EVENT_NAMES) {
+            es.addEventListener(eventName, (event: Event & { data?: string }) => {
+                if (!event.data) return;
+                try {
+                    const parsed = JSON.parse(event.data) as Record<string, unknown>;
+                    handleParsedEnvelope(parsed, eventName);
+                } catch (err: unknown) {
+                    logger.error(`Error parsing named ${eventName} event: ${String(err)}`);
+                }
+            });
+        }
 
-        // 3. Keepalive event listeners
+        // 3. Named station config / handshake events
+        for (const configEvent of CONFIG_EVENT_NAMES) {
+            es.addEventListener(configEvent, (event: Event & { data?: string }) => {
+                if (!event.data) return;
+                try {
+                    const parsed = JSON.parse(event.data) as Record<string, unknown>;
+                    applyStationConfig(configEvent, parsed);
+                } catch (err: unknown) {
+                    logger.error(`Error parsing named ${configEvent} event: ${String(err)}`);
+                }
+            });
+        }
+
+        // 4. Keepalive event listeners
         es.addEventListener('ping', resetPingCountdown);
         es.addEventListener('PING', resetPingCountdown);
         es.addEventListener('heartbeat', resetPingCountdown);
@@ -223,47 +310,13 @@ export function startRelayStream(config: RelayConfig): () => void {
         isTerminated = true;
         isConnected = false;
         stopTicker();
+        if (reconnectTimer) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+        }
         if (es) {
             es.close();
             es = null;
         }
     };
-}
-
-async function sendJobStatus(
-    config: RelayConfig,
-    pieceId: string,
-    success: boolean,
-    errorMessage?: string,
-): Promise<void> {
-    try {
-        const response = await fetch(
-            `${config.serverUrl}/api/stations/${config.stationId}/ack`,
-            {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'x-station-key': config.stationKey,
-                },
-                body: JSON.stringify({
-                    pieceIds: [pieceId],
-                    pieceId,
-                    status: success ? 'PRINTED' : 'FAILED',
-                    success,
-                    error: errorMessage,
-                    errorMessage,
-                    printedBy: `CZ_RELAY_V${config.version}`,
-                }),
-            },
-        );
-
-        if (!response.ok) {
-            const errText = await response.text();
-            logMessage(
-                `[CZ-Relay] ACK endpoint returned HTTP ${response.status}: ${errText}`,
-            );
-        }
-    } catch (err: unknown) {
-        logMessage(`[CZ-Relay] Network error delivering job status to cloud: ${String(err)}`);
-    }
 }
