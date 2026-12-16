@@ -1,38 +1,38 @@
 {
-    "name": "@cloudzillion/relay",
-    "version": "1.2.0",
-    "description": "Cloudzillion Relay (cloudzillion-relay) — on-premises hardware relay daemon for multi-printer routing, local LAN camera capture, and LAN diagnostics",
-    "type": "module",
-    "homepage": "https://github.com/cloudzillion/relay#readme",
-    "bugs": {
-        "url": "https://github.com/cloudzillion/relay/issues"
-    },
-    "repository": {
-        "type": "git",
-        "url": "git+https://github.com/cloudzillion/relay.git"
-    },
-    "license": "MIT",
-    "main": "dist/index.js",
-    "bin": {
-        "cloudzillion-relay": "dist/index.js"
-    },
-    "scripts": {
-        "dev": "node --loader ts-node/esm --watch src/index.ts",
-        "typecheck": "tsc --noEmit",
-        "compile": "tsc",
-        "test": "npm run compile && node --test test/*.test.mjs",
-        "bundle": "esbuild src/index.ts --bundle --platform=node --target=node20 --outfile=dist/bundle.cjs --format=cjs",
-        "build": "bash ./build.sh",
-        "start": "node --env-file=.env dist/index.js"
-    },
-    "dependencies": {
-        "eventsource": "^2.0.2"
-    },
-    "devDependencies": {
-        "@types/eventsource": "^1.1.15",
-        "@types/node": "^20.14.0",
-        "esbuild": "^0.21.5",
-        "ts-node": "^10.9.2",
-        "typescript": "^5.4.5"
-    }
+  "name": "@cloudzillion/relay",
+  "version": "1.2.0",
+  "description": "Cloudzillion Relay (cloudzillion-relay) — on-premises hardware relay daemon for multi-printer routing, local LAN camera capture, and LAN diagnostics",
+  "type": "module",
+  "homepage": "https://github.com/cloudzillion/relay#readme",
+  "bugs": {
+    "url": "https://github.com/cloudzillion/relay/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cloudzillion/relay.git"
+  },
+  "license": "MIT",
+  "main": "dist/index.js",
+  "bin": {
+    "cloudzillion-relay": "dist/index.js"
+  },
+  "scripts": {
+    "dev": "node --loader ts-node/esm --watch src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "compile": "tsc",
+    "test": "npm run compile && node --test test/*.test.mjs",
+    "bundle": "esbuild src/index.ts --bundle --platform=node --target=node20 --outfile=dist/bundle.cjs --format=cjs",
+    "build": "bash ./build.sh",
+    "start": "node --env-file=.env dist/index.js"
+  },
+  "dependencies": {
+    "eventsource": "^2.0.2"
+  },
+  "devDependencies": {
+    "@types/eventsource": "^1.1.15",
+    "@types/node": "^20.14.0",
+    "esbuild": "^0.21.5",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.4.5"
+  }
 }

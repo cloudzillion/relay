@@ -34,7 +34,7 @@ function waitFor(predicate, label, timeoutMs = 5000) {
     });
 }
 
-test('B01: comment-only (: ping) and named HEARTBEAT SSE traffic keep idle connection alive without watchdog churn', async (t) => {
+test('B01: pure comment-only (: ping) SSE traffic keeps idle connection alive without watchdog churn', async (t) => {
     const stationId = crypto.randomUUID();
     const stationKey = 'cz_live_comment_keepalive_secret';
     const connections = [];
@@ -50,15 +50,10 @@ test('B01: comment-only (: ping) and named HEARTBEAT SSE traffic keep idle conne
             });
             res.flushHeaders();
             res.write(': ping\n\n');
-            let tick = 0;
             const timer = setInterval(() => {
                 if (!res.writableEnded) {
-                    tick++;
-                    if (tick % 3 === 0) {
-                        res.write(`event: HEARTBEAT\ndata: ${JSON.stringify({ ts: new Date().toISOString() })}\n\n`);
-                    } else {
-                        res.write(': ping\n\n');
-                    }
+                    // Send ONLY raw SSE comments (no named HEARTBEAT events) to verify B01 observer
+                    res.write(': ping\n\n');
                 }
             }, 70);
             pingTimers.push(timer);
@@ -81,7 +76,7 @@ test('B01: comment-only (: ping) and named HEARTBEAT SSE traffic keep idle conne
     }
 
     const stopStream = startRelayStream({
-        version: '1.1.0',
+        version: '1.2.1',
         serverUrl: `http://127.0.0.1:${port}`,
         stationId,
         stationKey,
@@ -232,7 +227,7 @@ test('N05-R1: production Multiverse wire contract — silent watchdog reconnect,
 
     const baseUrl = `http://127.0.0.1:${httpPort}`;
     const stopStream = startRelayStream({
-        version: '1.1.0',
+        version: '1.2.1',
         serverUrl: baseUrl,
         stationId: STATION_ID,
         stationKey: STATION_KEY,
@@ -259,7 +254,7 @@ test('N05-R1: production Multiverse wire contract — silent watchdog reconnect,
 
         for (const conn of streamConnections.slice(0, 2)) {
             assert.equal(conn.headers['x-station-key'], STATION_KEY);
-            assert.equal(conn.headers['x-relay-version'], '1.1.0');
+            assert.equal(conn.headers['x-relay-version'], '1.2.1');
             assert.equal(conn.headers['x-relay-ffmpeg'], 'false');
             assert.equal(String(conn.headers['x-relay-capabilities']).includes('camera.clip'), false);
             assert.equal(String(conn.headers['x-relay-capabilities']).includes('print.raw'), true);

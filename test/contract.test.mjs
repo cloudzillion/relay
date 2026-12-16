@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import test from 'node:test';
 import {
@@ -30,7 +32,13 @@ import { BoundedAsyncQueue } from '../dist/handlers/types.js';
 import { PrinterQueueManager } from '../dist/printer.js';
 import { buildTestPrintBuffer } from '../dist/protocols.js';
 import { PrinterRegistry } from '../dist/registry.js';
-import { buildRelayHeaders } from '../dist/sse.js';
+import {
+    buildEventSourceInit,
+    buildRelayHeaders,
+    ObservedHttpAgent,
+    ObservedHttpsAgent,
+    startRelayStream,
+} from '../dist/sse.js';
 
 const STATION_UUID = '9f1e2c3d-4b5a-4e6f-8a7b-1c2d3e4f5a6b';
 const RECEIPT_PRINTER_UUID = '1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d';
@@ -44,7 +52,7 @@ const STANDALONE_DEV_UUID = '5e6f7a8b-9c0d-4e1f-8a2b-4c5d6e7f8a9b';
 function createTestConfig(overrides = {}) {
     const hasFfmpeg = overrides.hasFfmpeg ?? false;
     return {
-        version: '1.1.0',
+        version: '1.2.1',
         serverUrl: 'https://cloudzillion.com',
         stationId: STATION_UUID,
         stationKey: 'cz_live_test_key',
@@ -91,9 +99,73 @@ test('capabilities gate camera.clip strictly on hasFfmpeg', () => {
     assert.equal(headersNoFfmpeg['x-relay-ffmpeg'], 'false');
     assert.equal(headersNoFfmpeg['x-relay-capabilities'].includes('camera.clip'), false);
     assert.equal(headersNoFfmpeg['x-station-key'], 'cz_live_test_key');
-    assert.equal(headersNoFfmpeg['x-relay-version'], '1.1.0');
+    assert.equal(headersNoFfmpeg['x-relay-version'], '1.2.1');
     assert.ok(headersNoFfmpeg['x-relay-platform']);
     assert.ok(headersNoFfmpeg['x-relay-arch']);
+});
+
+test('startRelayStream configures https.servername + https.Agent for https:// URLs and http.Agent without https block for http:// URLs', () => {
+    const captured = [];
+
+    class SpyEventSource {
+        constructor(url, initDict) {
+            this.url = url;
+            this.initDict = initDict;
+            this.closed = false;
+            captured.push({ url, initDict });
+        }
+        addEventListener() {}
+        close() {
+            this.closed = true;
+        }
+    }
+
+    // 1. HTTPS server URL (e.g. https://cloudzillion.com)
+    const httpsConfig = createTestConfig({ serverUrl: 'https://cloudzillion.com' });
+    const stopHttps = startRelayStream(httpsConfig, { EventSourceCtor: SpyEventSource });
+    try {
+        assert.equal(captured.length, 1);
+        const { url, initDict } = captured[0];
+        assert.equal(url, `https://cloudzillion.com/api/stations/${STATION_UUID}/stream`);
+        assert.equal('createConnection' in initDict, false, 'Must not override top-level createConnection');
+        assert.equal('agent' in initDict, false, 'HTTPS init should place agent inside https block');
+        assert.ok(initDict.https, 'HTTPS init must include https options block');
+        assert.equal(initDict.https.servername, 'cloudzillion.com');
+        assert.ok(initDict.https.agent instanceof https.Agent);
+        assert.ok(initDict.https.agent instanceof ObservedHttpsAgent);
+        assert.equal(initDict.https.agent.keepAlive, false);
+        assert.deepEqual(initDict.headers, buildRelayHeaders(httpsConfig));
+        assert.equal(initDict.headers['x-relay-version'], '1.2.1');
+    } finally {
+        stopHttps();
+    }
+
+    // 2. HTTP server URL (e.g. local http://127.0.0.1:3000)
+    const httpConfig = createTestConfig({ serverUrl: 'http://127.0.0.1:3000' });
+    const stopHttp = startRelayStream(httpConfig, { EventSourceCtor: SpyEventSource });
+    try {
+        assert.equal(captured.length, 2);
+        const { url, initDict } = captured[1];
+        assert.equal(url, `http://127.0.0.1:3000/api/stations/${STATION_UUID}/stream`);
+        assert.equal('createConnection' in initDict, false, 'Must not override top-level createConnection');
+        assert.equal('https' in initDict, false, 'HTTP init must omit https block');
+        assert.ok(initDict.agent instanceof http.Agent);
+        assert.ok(initDict.agent instanceof ObservedHttpAgent);
+        assert.equal(initDict.agent.keepAlive, false);
+        assert.deepEqual(initDict.headers, buildRelayHeaders(httpConfig));
+    } finally {
+        stopHttp();
+    }
+
+    // 3. Direct buildEventSourceInit check for custom HTTPS hostname with explicit port
+    const customHttps = buildEventSourceInit(
+        'https://relay-eu.cloudzillion.com:8443/api/stations/test/stream',
+        httpsConfig,
+        () => {},
+    );
+    assert.equal(customHttps.initDict.https?.servername, 'relay-eu.cloudzillion.com');
+    assert.ok(customHttps.initDict.https?.agent instanceof https.Agent);
+    customHttps.agent.destroy();
 });
 
 test('B02-R1: strict authoritative registry checks every supplied ID, validates lane ownership, uses registry host/port over stale job IP, and supports multi-lane devices', () => {

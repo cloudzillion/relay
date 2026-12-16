@@ -1,8 +1,10 @@
 // src/sse.ts
+import diagnosticsChannel from 'diagnostics_channel';
 import EventSource from 'eventsource';
 import http from 'http';
 import https from 'https';
 import net from 'net';
+import type { Duplex } from 'stream';
 import { sendAck, type AckPayload } from './ack.js';
 import type { RelayConfig } from './config.js';
 import {
@@ -33,14 +35,105 @@ const CONFIG_EVENT_SET = new Set<string>(CONFIG_EVENT_NAMES);
 const KEEPALIVE_EVENTS = new Set<string>(['PING', 'HEARTBEAT', 'KEEPALIVE', 'KEEP-ALIVE']);
 const MEDIA_EVENTS = new Set<JobEventType>(['CAMERA_SNAPSHOT', 'CAMERA_CLIP', 'LOCAL_FETCH']);
 
-type AgentCreateConnection = (
-    options: Record<string, unknown>,
-    cb?: (err: Error | null, socket?: net.Socket) => void,
-) => net.Socket;
-
-type ExtendedEventSourceInit = EventSource.EventSourceInitDict & {
-    createConnection?: AgentCreateConnection;
+export type ExtendedEventSourceInit = EventSource.EventSourceInitDict & {
+    agent?: http.Agent;
+    https?: EventSource.EventSourceInitDict['https'] & {
+        servername?: string;
+        agent?: https.Agent;
+    };
 };
+
+export type StartRelayStreamOptions = {
+    EventSourceCtor?: typeof EventSource;
+};
+
+export class ObservedHttpsAgent extends https.Agent {
+    private readonly onSocket: (socket: net.Socket) => void;
+
+    constructor(onSocket: (socket: net.Socket) => void) {
+        super({ keepAlive: false });
+        this.onSocket = onSocket;
+    }
+
+    override createConnection(
+        options: https.RequestOptions | Parameters<typeof net.connect>[0],
+        callback?: (err: Error | null, stream: Duplex) => void,
+    ): net.Socket {
+        const wrappedCb = callback
+            ? (err: Error | null, stream: Duplex) => {
+                  if (!err && stream instanceof net.Socket) {
+                      this.onSocket(stream);
+                  }
+                  callback(err, stream);
+              }
+            : undefined;
+        const socket = super.createConnection(options as never, wrappedCb as never) as net.Socket;
+        if (socket) {
+            this.onSocket(socket);
+        }
+        return socket;
+    }
+}
+
+export class ObservedHttpAgent extends http.Agent {
+    private readonly onSocket: (socket: net.Socket) => void;
+
+    constructor(onSocket: (socket: net.Socket) => void) {
+        super({ keepAlive: false });
+        this.onSocket = onSocket;
+    }
+
+    override createConnection(
+        options: http.ClientRequestArgs | Parameters<typeof net.connect>[0],
+        callback?: (err: Error | null, stream: Duplex) => void,
+    ): net.Socket {
+        const wrappedCb = callback
+            ? (err: Error | null, stream: Duplex) => {
+                  if (!err && stream instanceof net.Socket) {
+                      this.onSocket(stream);
+                  }
+                  callback(err, stream);
+              }
+            : undefined;
+        const socket = super.createConnection(options as never, wrappedCb as never) as net.Socket;
+        if (socket) {
+            this.onSocket(socket);
+        }
+        return socket;
+    }
+}
+
+export function buildEventSourceInit(
+    streamUrl: string,
+    config: RelayConfig,
+    onSocket: (socket: net.Socket) => void,
+): { initDict: ExtendedEventSourceInit; agent: http.Agent | https.Agent } {
+    const parsedUrl = new URL(streamUrl);
+    const headers = buildRelayHeaders(config);
+
+    if (parsedUrl.protocol === 'https:') {
+        const agent = new ObservedHttpsAgent(onSocket);
+        return {
+            agent,
+            initDict: {
+                headers,
+                https: {
+                    servername: parsedUrl.hostname,
+                    agent,
+                },
+            },
+        };
+    }
+
+    const agent = new ObservedHttpAgent(onSocket);
+    return {
+        agent,
+        initDict: {
+            headers,
+            agent,
+        },
+    };
+}
 
 function capabilityForEvent(eventType: JobEventType): string {
     if (eventType === 'CAMERA_SNAPSHOT') return 'camera.snapshot';
@@ -77,8 +170,11 @@ export function buildRelayHeaders(config: RelayConfig): Record<string, string> {
     };
 }
 
-export function startRelayStream(config: RelayConfig): () => void {
+export function startRelayStream(config: RelayConfig, options?: StartRelayStreamOptions): () => void {
+    const EventSourceImpl = options?.EventSourceCtor ?? EventSource;
     const streamUrl = `${config.serverUrl}/api/stations/${config.stationId}/stream`;
+    const parsedStreamUrl = new URL(streamUrl);
+    const expectedStreamPath = `${parsedStreamUrl.pathname}${parsedStreamUrl.search}`;
     logger.info(`v${config.version} connecting to ${streamUrl}...`);
 
     const registry = new PrinterRegistry(config.fallbackPrinterIp, config.fallbackPrinterPort);
@@ -94,7 +190,9 @@ export function startRelayStream(config: RelayConfig): () => void {
     };
 
     let es: EventSource | null = null;
+    let activeAgent: http.Agent | https.Agent | null = null;
     let activeSocket: net.Socket | null = null;
+    let activeResponse: http.IncomingMessage | null = null;
     let isTerminated = false;
     let tickerTimer: NodeJS.Timeout | null = null;
     let reconnectTimer: NodeJS.Timeout | null = null;
@@ -185,9 +283,15 @@ export function startRelayStream(config: RelayConfig): () => void {
         resetWatchdog();
     }
 
-    // Observes raw incoming bytes on the established SSE socket so SSE comment lines (`: ping`)
+    // Observes raw incoming bytes on the established SSE socket/response so SSE comment lines (`: ping`)
     // also reset `lastActivityAt` and the inactivity watchdog (B01).
     const onSocketData = (chunk: Buffer): void => {
+        if (isConnected && chunk && chunk.length > 0) {
+            recordStreamActivity();
+        }
+    };
+
+    const onResponseData = (chunk: Buffer): void => {
         if (isConnected && chunk && chunk.length > 0) {
             recordStreamActivity();
         }
@@ -198,7 +302,48 @@ export function startRelayStream(config: RelayConfig): () => void {
             activeSocket.off('data', onSocketData);
             activeSocket = null;
         }
+        if (activeResponse) {
+            activeResponse.off('data', onResponseData);
+            activeResponse = null;
+        }
+        if (activeAgent) {
+            activeAgent.destroy();
+            activeAgent = null;
+        }
     }
+
+    // Observe the underlying Node IncomingMessage for this station's SSE request so raw `: ping`
+    // SSE comment lines reset the inactivity watchdog even when eventsource@2.0.2 discards comments
+    // and bypasses custom Agent options.
+    const onClientRequestCreated = (message: unknown): void => {
+        if (isTerminated || !message || typeof message !== 'object') return;
+        const req = (message as { request?: http.ClientRequest }).request;
+        if (!req) return;
+        const reqKey = req.getHeader('x-station-key');
+        const reqAccept = req.getHeader('accept');
+        if (
+            req.path === expectedStreamPath &&
+            reqKey === config.stationKey &&
+            typeof reqAccept === 'string' &&
+            reqAccept.includes('text/event-stream')
+        ) {
+            req.once('response', (res: http.IncomingMessage) => {
+                if (isTerminated || res.statusCode !== 200) return;
+                // Attach on nextTick so eventsource's synchronous response handler attaches first
+                process.nextTick(() => {
+                    if (isTerminated || res.destroyed) return;
+                    if (activeResponse && activeResponse !== res) {
+                        activeResponse.off('data', onResponseData);
+                    }
+                    activeResponse = res;
+                    res.off('data', onResponseData);
+                    res.on('data', onResponseData);
+                });
+            });
+        }
+    };
+
+    diagnosticsChannel.subscribe('http.client.request.created', onClientRequestCreated);
 
     function stopHeartbeatPost(): void {
         if (heartbeatPostTimer) {
@@ -459,31 +604,19 @@ export function startRelayStream(config: RelayConfig): () => void {
 
         cleanupSocketObserver();
 
-        const createObservedConnection: AgentCreateConnection = (options, oncreate) => {
-            cleanupSocketObserver();
-            const proto = typeof options.protocol === 'string' ? options.protocol : new URL(streamUrl).protocol;
-            const isHttps = proto === 'https:';
-            const connectOpts: Record<string, unknown> = { ...options };
-            if (isHttps && !connectOpts.servername && typeof connectOpts.host === 'string') {
-                const hostOnly = connectOpts.host.split(':')[0];
-                if (hostOnly && !net.isIP(hostOnly)) {
-                    connectOpts.servername = hostOnly;
-                }
+        const { initDict, agent } = buildEventSourceInit(streamUrl, config, (socket) => {
+            if (activeSocket && activeSocket !== socket) {
+                activeSocket.off('data', onSocketData);
             }
-            const agent = (isHttps ? https.globalAgent : http.globalAgent) as unknown as {
-                createConnection: AgentCreateConnection;
-            };
-            const socket = agent.createConnection(connectOpts, oncreate);
             activeSocket = socket;
-            return socket;
-        };
+            if (isConnected) {
+                activeSocket.off('data', onSocketData);
+                activeSocket.on('data', onSocketData);
+            }
+        });
+        activeAgent = agent;
 
-        const initDict: ExtendedEventSourceInit = {
-            headers: buildRelayHeaders(config),
-            createConnection: createObservedConnection,
-        };
-
-        es = new EventSource(streamUrl, initDict);
+        es = new EventSourceImpl(streamUrl, initDict);
         resetWatchdog();
 
         es.onopen = () => {
@@ -571,6 +704,7 @@ export function startRelayStream(config: RelayConfig): () => void {
     return () => {
         isTerminated = true;
         isConnected = false;
+        diagnosticsChannel.unsubscribe('http.client.request.created', onClientRequestCreated);
         stopTicker();
         clearWatchdog();
         stopHeartbeatPost();

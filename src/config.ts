@@ -43,7 +43,7 @@ export type RelayConfig = {
 };
 
 const DEFAULT_SERVER_URL = 'https://cloudzillion.com';
-const FALLBACK_VERSION = '1.1.0';
+const FALLBACK_VERSION = '1.2.1';
 
 function readPackageVersion(): string {
     // Allow build-time injection or runtime discovery of package.json
