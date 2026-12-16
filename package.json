@@ -1,6 +1,6 @@
 {
   "name": "@cloudzillion/relay",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Cloudzillion Relay (cloudzillion-relay) — on-premises hardware relay daemon for multi-printer routing, local LAN camera capture, and LAN diagnostics",
   "type": "module",
   "homepage": "https://github.com/cloudzillion/relay#readme",
