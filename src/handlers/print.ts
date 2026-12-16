@@ -21,9 +21,16 @@ export type PrintJobData = {
     zplCommand?: string;
     rawCommand?: string;
 
-    // Additive optional routing, protocol, and binary encoding fields
+    // Additive optional routing, standalone device, protocol, and binary encoding fields
     jobId?: string;
+    jobType?: string;
+    isTagJob?: boolean;
+    isStandalone?: boolean;
+    stationId?: string | null;
     printerId?: string;
+    hardwareDeviceId?: string;
+    targetDeviceId?: string;
+    deviceId?: string;
     lane?: string;
     role?: string;
     printerIp?: string;
@@ -33,6 +40,8 @@ export type PrintJobData = {
     port?: number | string;
     protocol?: string;
     driver?: string;
+    impactMode?: boolean;
+    columns?: number | string;
     printer?: RawPrinterInput;
     rawBase64?: string;
     payloadBase64?: string;
@@ -45,8 +54,47 @@ export type PrintJobData = {
 
 function inferDefaultLane(eventType: JobEventType): string | undefined {
     if (eventType === 'RECEIPT_JOB') return 'receipt';
-    if (eventType === 'TAG_JOB') return 'tag';
+    if (eventType === 'TAG_JOB' || eventType === 'TAG_ZPL') return 'tag';
     return undefined;
+}
+
+/**
+ * Determines whether a job event is a garment tag job allowed to echo `pieceId` in `/ack`.
+ * Always returns false for RECEIPT_JOB, TEST_PRINT, LAN_PROBE, LOCAL_FETCH, and CAMERA_* events
+ * so the server never rejects non-tag ACKs with `400 NOT_TAG_JOB`.
+ */
+export function isTagPrintEvent(eventType: JobEventType, raw: Record<string, unknown>): boolean {
+    if (eventType === 'TAG_JOB' || eventType === 'TAG_ZPL') {
+        return true;
+    }
+    if (eventType !== 'PRINT_JOB') {
+        return false;
+    }
+
+    const data = raw as PrintJobData;
+    const lane = (data.lane || data.role || data.printer?.lane || data.printer?.role || '').trim().toLowerCase();
+    const jobType = (data.jobType || '').trim().toUpperCase();
+
+    if (lane === 'receipt' || jobType === 'RECEIPT' || jobType === 'RECEIPT_JOB' || jobType === 'TEST_PRINT') {
+        return false;
+    }
+    if (data.isTagJob === true) {
+        return true;
+    }
+    if (lane === 'tag' || jobType === 'TAG_ZPL' || jobType === 'TAG_JOB' || jobType === 'GARMENT_TAG') {
+        return true;
+    }
+    // Backwards-compatible legacy garment PRINT_JOB payloads include pieceId alongside tag fields
+    return Boolean(
+        data.pieceId &&
+            (data.tagBarcode || data.zplCommand || data.garmentLabel || data.garmentType || data.pieceNumber !== undefined),
+    );
+}
+
+function cleanStr(value: unknown): string | undefined {
+    if (typeof value !== 'string') return undefined;
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
 }
 
 export async function handlePrintJob(
@@ -55,16 +103,36 @@ export async function handlePrintJob(
     ctx: RelayJobContext,
 ): Promise<AckPayload> {
     const data = raw as PrintJobData;
-    const jobId = typeof data.jobId === 'string' && data.jobId.trim() ? data.jobId.trim() : undefined;
-    const pieceId = typeof data.pieceId === 'string' && data.pieceId.trim() ? data.pieceId.trim() : undefined;
+    const jobId = cleanStr(data.jobId);
+    const pieceId = isTagPrintEvent(eventType, raw) ? cleanStr(data.pieceId) : undefined;
+    const requestedPrinterId = cleanStr(data.printerId || data.printer?.printerId || data.printer?.id);
+    const requestedHardwareDeviceId = cleanStr(
+        data.hardwareDeviceId || data.deviceId || data.printer?.hardwareDeviceId || data.printer?.deviceId,
+    );
+    const requestedTargetDeviceId = cleanStr(data.targetDeviceId || data.printer?.targetDeviceId);
+    const requestedDeviceId = cleanStr(data.deviceId || data.printer?.deviceId);
     const label = data.tagBarcode || data.orderNumber || jobId || pieceId || eventType;
     const garmentInfo = data.garmentLabel || data.garmentType ? ` (${data.garmentLabel || data.garmentType})` : '';
 
-    // 1. Resolve target printer dynamically (job payload -> live station registry -> optional env fallback)
+    // 1. Resolve target printer dynamically (strict authoritative registry enforcement unless isStandalone: true)
     const defaultLane = inferDefaultLane(eventType);
+    const explicitLane = (data.lane || data.role || data.printer?.lane || data.printer?.role || defaultLane || '')
+        .trim()
+        .toLowerCase();
+    const requestedSelector =
+        requestedPrinterId ||
+        requestedTargetDeviceId ||
+        requestedHardwareDeviceId ||
+        requestedDeviceId ||
+        explicitLane ||
+        undefined;
+
     const target = ctx.registry.resolveTarget(
         {
             printerId: data.printerId,
+            hardwareDeviceId: data.hardwareDeviceId,
+            targetDeviceId: data.targetDeviceId,
+            deviceId: data.deviceId,
             lane: data.lane,
             role: data.role,
             printerIp: data.printerIp,
@@ -74,25 +142,42 @@ export async function handlePrintJob(
             port: data.port,
             protocol: data.protocol,
             driver: data.driver,
+            impactMode: data.impactMode,
+            columns: data.columns,
+            isStandalone: data.isStandalone,
+            stationId: data.stationId,
             printer: data.printer,
         },
         defaultLane,
     );
 
     if (!target) {
-        const error =
-            'No target printer IP could be resolved from job payload, live station config, or PRINTER_IP fallback.';
-        logger.error(`✗ ${eventType} [${label}] failed: ${error}`);
+        const errorCode = requestedSelector ? 'PRINTER_NOT_FOUND' : 'NO_PRINTER_TARGET';
+        const error = requestedSelector
+            ? `Target printer "${requestedSelector}" is not present in the active station registry.`
+            : 'No target printer IP could be resolved from job payload, live station config, or PRINTER_IP fallback.';
+        logger.error(`✗ ${eventType} [${label}] failed (${errorCode}): ${error}`);
         return {
             pieceId,
             jobId,
             capability: 'print.raw',
+            printerId: requestedPrinterId,
+            hardwareDeviceId: requestedHardwareDeviceId,
+            targetDeviceId: requestedTargetDeviceId,
+            lane: explicitLane || undefined,
             status: 'FAILED',
             success: false,
-            errorCode: 'NO_PRINTER_TARGET',
+            errorCode,
             error,
         };
     }
+
+    const ackDeviceFields = {
+        printerId: target.printerId ?? requestedPrinterId,
+        hardwareDeviceId: target.hardwareDeviceId ?? requestedHardwareDeviceId,
+        targetDeviceId: target.targetDeviceId ?? requestedTargetDeviceId,
+        lane: target.lane,
+    };
 
     // 2. Enforce LAN SSRF guardrails and port bounds
     const hostCheck = validateLanHost(target.host, ctx.config.networkPolicy);
@@ -102,8 +187,7 @@ export async function handlePrintJob(
             pieceId,
             jobId,
             capability: 'print.raw',
-            printerId: target.printerId,
-            lane: target.lane,
+            ...ackDeviceFields,
             targetHost: target.host,
             targetPort: target.port,
             protocol: target.protocol,
@@ -121,8 +205,7 @@ export async function handlePrintJob(
             pieceId,
             jobId,
             capability: 'print.raw',
-            printerId: target.printerId,
-            lane: target.lane,
+            ...ackDeviceFields,
             targetHost: hostCheck.normalizedHost,
             protocol: target.protocol,
             status: 'FAILED',
@@ -141,9 +224,11 @@ export async function handlePrintJob(
                 host: hostCheck.normalizedHost,
                 port: portCheck.port,
                 protocol: target.protocol,
-                printerId: target.printerId,
+                printerId: ackDeviceFields.printerId,
                 lane: target.lane,
                 printerName: target.printerName,
+                impactMode: target.impactMode,
+                columns: target.columns,
                 relayVersion: ctx.config.version,
             }),
             source: 'testSlip',
@@ -157,8 +242,7 @@ export async function handlePrintJob(
             pieceId,
             jobId,
             capability: 'print.raw',
-            printerId: target.printerId,
-            lane: target.lane,
+            ...ackDeviceFields,
             targetHost: hostCheck.normalizedHost,
             targetPort: portCheck.port,
             protocol: target.protocol,
@@ -172,7 +256,8 @@ export async function handlePrintJob(
     const targetKey = `${hostCheck.normalizedHost}:${portCheck.port}`;
     const routeTag = [
         target.lane ? `lane=${target.lane}` : '',
-        target.printerId ? `printerId=${target.printerId}` : '',
+        ackDeviceFields.printerId ? `printerId=${ackDeviceFields.printerId}` : '',
+        ackDeviceFields.hardwareDeviceId ? `hardwareDeviceId=${ackDeviceFields.hardwareDeviceId}` : '',
         `src=${target.source}`,
     ]
         .filter(Boolean)
@@ -200,8 +285,7 @@ export async function handlePrintJob(
             pieceId,
             jobId,
             capability: 'print.raw',
-            printerId: target.printerId,
-            lane: target.lane,
+            ...ackDeviceFields,
             targetHost: result.host,
             targetPort: result.port,
             protocol: target.protocol,
@@ -220,8 +304,7 @@ export async function handlePrintJob(
         pieceId,
         jobId,
         capability: 'print.raw',
-        printerId: target.printerId,
-        lane: target.lane,
+        ...ackDeviceFields,
         targetHost: result.host,
         targetPort: result.port,
         protocol: target.protocol,

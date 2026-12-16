@@ -18,6 +18,7 @@ type ProbeTargetInput = {
     printerIp?: string;
     port?: number | string;
     url?: string;
+    path?: string;
     protocol?: string;
     timeoutMs?: number;
 };
@@ -29,6 +30,7 @@ type LanProbeJobData = {
     printerIp?: string;
     port?: number | string;
     url?: string;
+    path?: string;
     protocol?: string;
     timeoutMs?: number;
     targets?: ProbeTargetInput[];
@@ -185,6 +187,7 @@ export async function handleLanProbeJob(
             host: data.host || data.ip || data.printerIp,
             port: data.port,
             url: data.url,
+            path: data.path,
             protocol: data.protocol,
             timeoutMs: data.timeoutMs,
         });
@@ -227,6 +230,44 @@ export async function handleLanProbeJob(
             }
 
             const rawHost = (item.host || item.ip || item.printerIp || '').trim();
+            const proto = (item.protocol || '').trim().toLowerCase();
+
+            // N01: Synthesize HTTP/HTTPS URL when protocol is http/https + host without pre-built url
+            if ((proto === 'http' || proto === 'https') && rawHost) {
+                const defaultHttpPort = proto === 'https' ? 443 : 80;
+                const hasExplicitPort = item.port !== undefined && item.port !== null && String(item.port).trim() !== '';
+                if (hasExplicitPort) {
+                    const portCheck = validatePort(item.port, defaultHttpPort);
+                    if (!portCheck.valid) {
+                        return {
+                            target: `${proto}://${rawHost}:${String(item.port)}`,
+                            host: rawHost,
+                            protocol: proto,
+                            reachable: false,
+                            latencyMs: 0,
+                            errorCode: 'INVALID_PORT',
+                            error: portCheck.error,
+                        };
+                    }
+                    const rawPath =
+                        typeof item.path === 'string' && item.path.trim().length > 0
+                            ? item.path.trim().startsWith('/')
+                                ? item.path.trim()
+                                : `/${item.path.trim()}`
+                            : '/';
+                    const synthesizedUrl = `${proto}://${rawHost}:${portCheck.port}${rawPath}`;
+                    return probeHttp(synthesizedUrl, timeoutMs, ctx);
+                }
+                const rawPath =
+                    typeof item.path === 'string' && item.path.trim().length > 0
+                        ? item.path.trim().startsWith('/')
+                            ? item.path.trim()
+                            : `/${item.path.trim()}`
+                        : '/';
+                const synthesizedUrl = `${proto}://${rawHost}${rawPath}`;
+                return probeHttp(synthesizedUrl, timeoutMs, ctx);
+            }
+
             const hostCheck = validateLanHost(rawHost, ctx.config.networkPolicy);
             if (!hostCheck.valid) {
                 return {
