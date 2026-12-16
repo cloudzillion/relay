@@ -372,12 +372,21 @@ export class PrinterRegistry {
         const requestedTargetDeviceId = cleanId(hints.targetDeviceId || hints.printer?.targetDeviceId);
         const requestedDeviceId = cleanId(hints.deviceId || hints.printer?.deviceId);
 
-        // Preserve every distinct explicitly supplied ID so missing or conflicting IDs always fail closed
-        const suppliedIds = Array.from(
+        // Collect every top-level and nested legacy selector independently so contradictory
+        // or removed IDs always fail closed (PRINTER_NOT_FOUND).
+        const lookupIds = Array.from(
             new Set(
-                [requestedPrinterId, requestedHardwareDeviceId, requestedTargetDeviceId, requestedDeviceId].filter(
-                    (v): v is string => Boolean(v),
-                ),
+                [
+                    cleanId(hints.printerId),
+                    cleanId(hints.hardwareDeviceId),
+                    cleanId(hints.targetDeviceId),
+                    cleanId(hints.deviceId),
+                    cleanId(hints.printer?.printerId),
+                    cleanId(hints.printer?.id),
+                    cleanId(hints.printer?.hardwareDeviceId),
+                    cleanId(hints.printer?.targetDeviceId),
+                    cleanId(hints.printer?.deviceId),
+                ].filter((v): v is string => Boolean(v)),
             ),
         );
 
@@ -398,8 +407,8 @@ export class PrinterRegistry {
         // Active whenever a STATION_CONFIG / CONFIG_UPDATE snapshot has been received AND the job
         // is NOT explicitly flagged standalone (`isStandalone: true`).
         if (this.hasAuthoritativeConfig && hints.isStandalone !== true) {
-            if (suppliedIds.length > 0) {
-                const commonProfiles = this.resolveCommonProfilesByIds(suppliedIds);
+            if (lookupIds.length > 0) {
+                const commonProfiles = this.resolveCommonProfilesByIds(lookupIds);
                 if (!commonProfiles || commonProfiles.length === 0) {
                     return null;
                 }
@@ -515,7 +524,7 @@ export class PrinterRegistry {
         }
 
         // Pre-config fallback when no explicit job IP/host was supplied
-        if (suppliedIds.length > 0 || requestedLane) {
+        if (lookupIds.length > 0 || requestedLane) {
             return null;
         }
 

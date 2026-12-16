@@ -147,6 +147,22 @@ test('B02-R1: strict authoritative registry checks every supplied ID, validates 
         null,
     );
 
+    // 1b. Contradictory top-level vs. nested legacy printer selectors -> rejected (null)
+    assert.equal(
+        registry.resolveTarget({
+            printerId: RECEIPT_PRINTER_UUID,
+            printer: { id: TAG_PRINTER_UUID, host: '192.168.0.102' },
+        }),
+        null,
+    );
+    assert.equal(
+        registry.resolveTarget({
+            printerId: RECEIPT_PRINTER_UUID,
+            printer: { printerId: crypto.randomUUID(), deviceId: TAG_HW_UUID },
+        }),
+        null,
+    );
+
     // 2. Removed/unknown printerId paired with valid hardwareDeviceId + stale IP -> rejected (null)
     assert.equal(
         registry.resolveTarget({
@@ -571,6 +587,78 @@ test('N04-R2: streaming size guard rejects oversized Content-Length upfront and 
         assert.equal(streamReject.mediaAssetId, assetUuid);
         assert.equal(streamCancelled, true, 'Oversized chunked stream must be cancelled incrementally');
         assert.ok(chunksEmitted <= 4, `Expected early incremental abort, but emitted ${chunksEmitted} chunks`);
+
+        // 3. Invalid non-image HTTP 200 payload fails magic-byte guard with INVALID_MEDIA_RESPONSE and skips PUT
+        let putCount = 0;
+        globalThis.fetch = async (_url, init) => {
+            if (init?.method === 'PUT') {
+                putCount++;
+                return new Response(null, { status: 200 });
+            }
+            return new Response(Buffer.from('not an image payload', 'utf8'), {
+                status: 200,
+                headers: { 'content-type': 'image/jpeg' },
+            });
+        };
+
+        const invalidMedia = await handleMediaJob(
+            'CAMERA_SNAPSHOT',
+            {
+                jobId: crypto.randomUUID(),
+                snapshotUrl: 'http://192.168.0.60/bad.jpg',
+                uploadUrl: 'https://storage.example/put/bad',
+                storageKey: 'tenants/t1/snaps/bad.jpg',
+                mediaAssetId: assetUuid,
+                expectedMimeType: 'image/jpeg',
+            },
+            ctx,
+        );
+        assert.equal(invalidMedia.status, 'FAILED');
+        assert.equal(invalidMedia.errorCode, 'INVALID_MEDIA_RESPONSE');
+        assert.equal(invalidMedia.storageKey, 'tenants/t1/snaps/bad.jpg');
+        assert.equal(invalidMedia.mediaAssetId, assetUuid);
+        assert.equal(putCount, 0, 'Non-image HTTP 200 payload must never be uploaded');
+
+        // 4. Slow response body read aborted when expiresAt elapses mid-body -> JOB_EXPIRED
+        globalThis.fetch = async (_url, init) => {
+            const signal = init?.signal;
+            return {
+                ok: true,
+                status: 200,
+                headers: new Headers({ 'content-type': 'image/jpeg' }),
+                arrayBuffer: () =>
+                    new Promise((_resolve, reject) => {
+                        const onAbort = () => {
+                            const err = new Error('The operation was aborted');
+                            err.name = 'AbortError';
+                            reject(err);
+                        };
+                        if (signal?.aborted) {
+                            onAbort();
+                        } else {
+                            signal?.addEventListener('abort', onAbort, { once: true });
+                        }
+                    }),
+            };
+        };
+
+        const slowBodyExpired = await handleMediaJob(
+            'CAMERA_SNAPSHOT',
+            {
+                jobId: crypto.randomUUID(),
+                snapshotUrl: 'http://192.168.0.60/slow.jpg',
+                uploadUrl: 'https://storage.example/put/slow',
+                storageKey: 'tenants/t1/snaps/slow.jpg',
+                mediaAssetId: assetUuid,
+                expectedMimeType: 'image/jpeg',
+                expiresAt: new Date(Date.now() + 80).toISOString(),
+            },
+            ctx,
+        );
+        assert.equal(slowBodyExpired.status, 'FAILED');
+        assert.equal(slowBodyExpired.errorCode, 'JOB_EXPIRED');
+        assert.equal(slowBodyExpired.storageKey, 'tenants/t1/snaps/slow.jpg');
+        assert.equal(slowBodyExpired.mediaAssetId, assetUuid);
     } finally {
         globalThis.fetch = originalFetch;
     }
