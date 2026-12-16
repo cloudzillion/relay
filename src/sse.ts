@@ -4,6 +4,8 @@ import { sendAck } from './ack.js';
 import type { RelayConfig } from './config.js';
 import { JobDeduplicator } from './dedupe.js';
 import { CAPABILITY_HANDLERS, JOB_EVENT_NAMES, isJobEventType } from './handlers/index.js';
+import { extractMediaMetadata } from './handlers/media.js';
+import { isTagPrintEvent } from './handlers/print.js';
 import { BoundedAsyncQueue, type JobEventType, type RelayJobContext } from './handlers/types.js';
 import { clearLiveStatus, getTimestamp, logger } from './logger.js';
 import { PrinterQueueManager } from './printer.js';
@@ -21,6 +23,42 @@ const CONFIG_EVENT_NAMES = [
 
 const CONFIG_EVENT_SET = new Set<string>(CONFIG_EVENT_NAMES);
 const KEEPALIVE_EVENTS = new Set<string>(['PING', 'HEARTBEAT', 'KEEPALIVE', 'KEEP-ALIVE']);
+const MEDIA_EVENTS = new Set<JobEventType>(['CAMERA_SNAPSHOT', 'CAMERA_CLIP', 'LOCAL_FETCH']);
+
+function capabilityForEvent(eventType: JobEventType): string {
+    if (eventType === 'CAMERA_SNAPSHOT') return 'camera.snapshot';
+    if (eventType === 'CAMERA_CLIP') return 'camera.clip';
+    if (eventType === 'LOCAL_FETCH') return 'local.http';
+    if (eventType === 'LAN_PROBE') return 'lan.probe';
+    return 'print.raw';
+}
+
+function resolveSameOriginUrl(rawTarget: string, baseServerUrl: string): string | null {
+    try {
+        const base = new URL(baseServerUrl);
+        const resolved = new URL(rawTarget, base);
+        if (resolved.origin !== base.origin) {
+            logger.warn(
+                `Ignoring heartbeatUrl with mismatched origin (${resolved.origin} !== ${base.origin}).`,
+            );
+            return null;
+        }
+        return resolved.toString();
+    } catch {
+        return null;
+    }
+}
+
+export function buildRelayHeaders(config: RelayConfig): Record<string, string> {
+    return {
+        'x-station-key': config.stationKey,
+        'x-relay-version': config.version,
+        'x-relay-capabilities': config.capabilities.join(','),
+        'x-relay-platform': config.platform,
+        'x-relay-arch': config.arch,
+        'x-relay-ffmpeg': String(config.hasFfmpeg),
+    };
+}
 
 export function startRelayStream(config: RelayConfig): () => void {
     const streamUrl = `${config.serverUrl}/api/stations/${config.stationId}/stream`;
@@ -42,7 +80,15 @@ export function startRelayStream(config: RelayConfig): () => void {
     let isTerminated = false;
     let tickerTimer: NodeJS.Timeout | null = null;
     let reconnectTimer: NodeJS.Timeout | null = null;
+    let watchdogTimer: NodeJS.Timeout | null = null;
+    let heartbeatPostTimer: NodeJS.Timeout | null = null;
     let reconnectAttempt = 0;
+
+    // Optional client-initiated heartbeat POST target (configured via env or STATION_CONFIG)
+    let activeHeartbeatUrl: string | null = config.heartbeatUrl
+        ? resolveSameOriginUrl(config.heartbeatUrl, config.serverUrl)
+        : null;
+    let activeHeartbeatIntervalMs = config.heartbeatIntervalMs;
 
     // Heartbeat & status tracking
     const EXPECTED_PING_INTERVAL_SEC = 45;
@@ -91,14 +137,111 @@ export function startRelayStream(config: RelayConfig): () => void {
         clearLiveStatus();
     }
 
-    function resetPingCountdown(): void {
+    function clearWatchdog(): void {
+        if (watchdogTimer) {
+            clearTimeout(watchdogTimer);
+            watchdogTimer = null;
+        }
+    }
+
+    function resetWatchdog(): void {
+        clearWatchdog();
+        if (isTerminated) return;
+        const timeoutMs = config.heartbeatWatchdogMs;
+        watchdogTimer = setTimeout(() => {
+            watchdogTimer = null;
+            if (isTerminated) return;
+            isConnected = false;
+            stopTicker();
+            stopHeartbeatPost();
+            scheduleReconnect('SSE heartbeat watchdog timeout');
+        }, timeoutMs);
+    }
+
+    function recordStreamActivity(): void {
         secondsUntilNextPing = EXPECTED_PING_INTERVAL_SEC;
+        resetWatchdog();
+    }
+
+    function stopHeartbeatPost(): void {
+        if (heartbeatPostTimer) {
+            clearInterval(heartbeatPostTimer);
+            heartbeatPostTimer = null;
+        }
+    }
+
+    async function sendClientHeartbeat(): Promise<void> {
+        if (!activeHeartbeatUrl || isTerminated || !isConnected) return;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 8000);
+        try {
+            const res = await fetch(activeHeartbeatUrl, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...buildRelayHeaders(config),
+                },
+                body: JSON.stringify({
+                    stationId: config.stationId,
+                    version: config.version,
+                    capabilities: config.capabilities,
+                    hasFfmpeg: config.hasFfmpeg,
+                    platform: config.platform,
+                    arch: config.arch,
+                }),
+                signal: controller.signal,
+            });
+            clearTimeout(timer);
+            if (!res.ok) {
+                logger.warn(`Client heartbeat POST ${activeHeartbeatUrl} returned HTTP ${res.status}.`);
+            } else {
+                logger.debug(`Client heartbeat delivered to ${activeHeartbeatUrl}.`);
+            }
+        } catch (err: unknown) {
+            clearTimeout(timer);
+            logger.warn(`Client heartbeat POST failed: ${String(err)}`);
+        }
+    }
+
+    function startHeartbeatPost(): void {
+        stopHeartbeatPost();
+        if (!activeHeartbeatUrl || isTerminated || !isConnected) return;
+        heartbeatPostTimer = setInterval(() => {
+            void sendClientHeartbeat();
+        }, activeHeartbeatIntervalMs);
     }
 
     function applyStationConfig(eventName: string, rawPayload: unknown): void {
         if (!rawPayload || typeof rawPayload !== 'object') return;
         const obj = rawPayload as Record<string, unknown>;
         const candidate = (obj.data && typeof obj.data === 'object' ? obj.data : obj) as StationConfigPayload;
+
+        // Pick up optional dynamic heartbeatUrl from STATION_CONFIG / CONFIG_UPDATE
+        if (typeof candidate.heartbeatUrl === 'string' && candidate.heartbeatUrl.trim().length > 0) {
+            const resolved = resolveSameOriginUrl(candidate.heartbeatUrl.trim(), config.serverUrl);
+            if (resolved) {
+                const urlChanged = resolved !== activeHeartbeatUrl;
+                let intervalChanged = false;
+                activeHeartbeatUrl = resolved;
+                if (
+                    typeof candidate.heartbeatIntervalMs === 'number' &&
+                    Number.isFinite(candidate.heartbeatIntervalMs) &&
+                    candidate.heartbeatIntervalMs >= 5000 &&
+                    candidate.heartbeatIntervalMs <= 85000
+                ) {
+                    const nextInterval = Math.round(candidate.heartbeatIntervalMs);
+                    intervalChanged = nextInterval !== activeHeartbeatIntervalMs;
+                    activeHeartbeatIntervalMs = nextInterval;
+                }
+                if ((urlChanged || intervalChanged) && isConnected) {
+                    logger.info(
+                        `Enabled periodic client heartbeat (${activeHeartbeatIntervalMs}ms) -> ${activeHeartbeatUrl}`,
+                    );
+                    startHeartbeatPost();
+                }
+            }
+        }
+
         const active = registry.applyConfigUpdate(candidate);
 
         if (active.length > 0) {
@@ -109,6 +252,8 @@ export function startRelayStream(config: RelayConfig): () => void {
                 })
                 .join(', ');
             logger.info(`Live station printer config synced via ${eventName} (${active.length}): ${summary}`);
+        } else if (Array.isArray(candidate.printers) && candidate.printers.length === 0) {
+            logger.info(`Live station printer config cleared via ${eventName} (0 printers registered).`);
         } else {
             logger.debug(`Received ${eventName} event without printer entries.`);
         }
@@ -136,9 +281,18 @@ export function startRelayStream(config: RelayConfig): () => void {
             } catch (err: unknown) {
                 const message = err instanceof Error ? err.message : String(err);
                 logger.error(`Unhandled error executing ${eventType}: ${message}`);
+                const mediaMeta = MEDIA_EVENTS.has(eventType) ? extractMediaMetadata(data) : undefined;
+                const pieceId =
+                    isTagPrintEvent(eventType, data) && typeof data.pieceId === 'string' && data.pieceId.trim()
+                        ? data.pieceId.trim()
+                        : undefined;
+
                 await sendAck(config, {
                     jobId,
-                    pieceId: typeof data.pieceId === 'string' ? data.pieceId : undefined,
+                    pieceId,
+                    capability: capabilityForEvent(eventType),
+                    storageKey: mediaMeta?.storageKey,
+                    mediaAssetId: mediaMeta?.mediaAssetId,
                     status: 'FAILED',
                     success: false,
                     errorCode: 'HANDLER_EXCEPTION',
@@ -156,7 +310,7 @@ export function startRelayStream(config: RelayConfig): () => void {
         const normalizedEvent = rawEventName ? rawEventName.trim().toUpperCase() : undefined;
 
         if (normalizedEvent && KEEPALIVE_EVENTS.has(normalizedEvent)) {
-            resetPingCountdown();
+            recordStreamActivity();
             return;
         }
 
@@ -198,6 +352,9 @@ export function startRelayStream(config: RelayConfig): () => void {
         if (isTerminated) return;
         if (reconnectTimer) return;
 
+        clearWatchdog();
+        stopHeartbeatPost();
+
         if (es) {
             es.close();
             es = null;
@@ -225,28 +382,25 @@ export function startRelayStream(config: RelayConfig): () => void {
         if (isTerminated) return;
 
         es = new EventSource(streamUrl, {
-            headers: {
-                'x-station-key': config.stationKey,
-                'x-relay-version': config.version,
-                'x-relay-capabilities': config.capabilities.join(','),
-                'x-relay-platform': config.platform,
-                'x-relay-arch': config.arch,
-                'x-relay-ffmpeg': String(config.hasFfmpeg),
-            },
+            headers: buildRelayHeaders(config),
         });
+        resetWatchdog();
 
         es.onopen = () => {
             isConnected = true;
             reconnectAttempt = 0;
             connectionUptimeSec = 0;
-            resetPingCountdown();
+            recordStreamActivity();
             logger.info('Connected to station stream. Ready for print, camera, and LAN jobs.');
             startTicker();
+            startHeartbeatPost();
         };
 
         es.onerror = (err: unknown) => {
             isConnected = false;
             stopTicker();
+            clearWatchdog();
+            stopHeartbeatPost();
             const errObj = err as { status?: number; message?: string } | undefined;
             const status = errObj?.status
                 ? `HTTP ${errObj.status}`
@@ -256,8 +410,8 @@ export function startRelayStream(config: RelayConfig): () => void {
 
         // 1. Unnamed standard messages
         es.onmessage = (event) => {
+            recordStreamActivity();
             if (!event.data || event.data === ': ping' || event.data === ': keep-alive') {
-                resetPingCountdown();
                 return;
             }
 
@@ -272,6 +426,7 @@ export function startRelayStream(config: RelayConfig): () => void {
         // 2. Named capability job events
         for (const eventName of JOB_EVENT_NAMES) {
             es.addEventListener(eventName, (event: Event & { data?: string }) => {
+                recordStreamActivity();
                 if (!event.data) return;
                 try {
                     const parsed = JSON.parse(event.data) as Record<string, unknown>;
@@ -285,6 +440,7 @@ export function startRelayStream(config: RelayConfig): () => void {
         // 3. Named station config / handshake events
         for (const configEvent of CONFIG_EVENT_NAMES) {
             es.addEventListener(configEvent, (event: Event & { data?: string }) => {
+                recordStreamActivity();
                 if (!event.data) return;
                 try {
                     const parsed = JSON.parse(event.data) as Record<string, unknown>;
@@ -296,12 +452,12 @@ export function startRelayStream(config: RelayConfig): () => void {
         }
 
         // 4. Keepalive event listeners
-        es.addEventListener('ping', resetPingCountdown);
-        es.addEventListener('PING', resetPingCountdown);
-        es.addEventListener('heartbeat', resetPingCountdown);
-        es.addEventListener('HEARTBEAT', resetPingCountdown);
-        es.addEventListener('keepalive', resetPingCountdown);
-        es.addEventListener('keep-alive', resetPingCountdown);
+        es.addEventListener('ping', recordStreamActivity);
+        es.addEventListener('PING', recordStreamActivity);
+        es.addEventListener('heartbeat', recordStreamActivity);
+        es.addEventListener('HEARTBEAT', recordStreamActivity);
+        es.addEventListener('keepalive', recordStreamActivity);
+        es.addEventListener('keep-alive', recordStreamActivity);
     }
 
     initEventSource();
@@ -310,6 +466,8 @@ export function startRelayStream(config: RelayConfig): () => void {
         isTerminated = true;
         isConnected = false;
         stopTicker();
+        clearWatchdog();
+        stopHeartbeatPost();
         if (reconnectTimer) {
             clearTimeout(reconnectTimer);
             reconnectTimer = null;

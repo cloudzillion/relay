@@ -15,6 +15,10 @@ export const RELAY_CAPABILITIES = [
 
 export type RelayCapability = (typeof RELAY_CAPABILITIES)[number];
 
+export function buildCapabilities(hasFfmpeg: boolean): RelayCapability[] {
+    return RELAY_CAPABILITIES.filter((cap) => cap !== 'camera.clip' || hasFfmpeg);
+}
+
 export type RelayConfig = {
     version: string;
     serverUrl: string;
@@ -24,6 +28,9 @@ export type RelayConfig = {
     fallbackPrinterPort?: number;
     reconnectIntervalMs: number;
     maxReconnectIntervalMs: number;
+    heartbeatWatchdogMs: number;
+    heartbeatIntervalMs: number;
+    heartbeatUrl?: string;
     logLevel: LogLevel;
     printerTimeoutMs: number;
     mediaTimeoutMs: number;
@@ -148,6 +155,28 @@ export function loadConfig(): RelayConfig {
 
     const maxReconnectIntervalMs = Math.max(reconnectIntervalMs, 60000);
 
+    // 70s silent watchdog stays safely under server RELAY_HEARTBEAT_STALE_MS (95s)
+    const heartbeatWatchdogMs = parsePositiveIntEnv(
+        process.env.CLOUDZILLION_HEARTBEAT_WATCHDOG_MS || process.env.CZ_HEARTBEAT_WATCHDOG_MS,
+        70000,
+        5000,
+        90000,
+    );
+
+    const heartbeatIntervalMs = parsePositiveIntEnv(
+        process.env.CLOUDZILLION_HEARTBEAT_INTERVAL_MS || process.env.CZ_HEARTBEAT_INTERVAL_MS,
+        30000,
+        5000,
+        85000,
+    );
+
+    const rawHeartbeatUrl = (
+        process.env.CLOUDZILLION_HEARTBEAT_URL ||
+        process.env.CZ_HEARTBEAT_URL ||
+        ''
+    ).trim();
+    const heartbeatUrl = rawHeartbeatUrl.length > 0 ? rawHeartbeatUrl : undefined;
+
     const logLevel = parseLogLevel(process.env.CLOUDZILLION_LOG_LEVEL || process.env.LOG_LEVEL);
     setLogLevel(logLevel);
 
@@ -172,6 +201,7 @@ export function loadConfig(): RelayConfig {
     }
 
     const hasFfmpeg = detectFfmpeg();
+    const capabilities = buildCapabilities(hasFfmpeg);
 
     return {
         version,
@@ -182,6 +212,9 @@ export function loadConfig(): RelayConfig {
         fallbackPrinterPort,
         reconnectIntervalMs,
         maxReconnectIntervalMs,
+        heartbeatWatchdogMs,
+        heartbeatIntervalMs,
+        heartbeatUrl,
         logLevel,
         printerTimeoutMs,
         mediaTimeoutMs,
@@ -193,6 +226,6 @@ export function loadConfig(): RelayConfig {
         hasFfmpeg,
         platform: process.platform,
         arch: process.arch,
-        capabilities: RELAY_CAPABILITIES,
+        capabilities,
     };
 }

@@ -15,6 +15,17 @@ import {
 } from '../network.js';
 import type { JobEventType, RelayJobContext } from './types.js';
 
+export type MediaContextMetadata = {
+    storageKey?: string;
+    storage_key?: string;
+    mediaAssetId?: string;
+    media_asset_id?: string;
+    expectedMimeType?: string;
+    expected_mime_type?: string;
+    expires_at?: string | number;
+    expiresAt?: string | number;
+};
+
 export type MediaJobData = {
     jobId?: string;
     url?: string;
@@ -33,7 +44,20 @@ export type MediaJobData = {
     uploadUrl?: string;
     uploadHeaders?: Record<string, string>;
     storageKey?: string;
+    storage_key?: string;
+    mediaAssetId?: string;
+    media_asset_id?: string;
+    expectedMimeType?: string;
+    expected_mime_type?: string;
     contentType?: string;
+
+    // Live-only expiry deadline (ISO string or epoch timestamp)
+    expires_at?: string | number;
+    expiresAt?: string | number;
+
+    // Optional server context envelope
+    context_metadata?: MediaContextMetadata;
+    contextMetadata?: MediaContextMetadata;
 
     // Video clip options
     durationSec?: number;
@@ -43,9 +67,110 @@ export type MediaJobData = {
     timeoutMs?: number;
 };
 
+export type ExtractedMediaMetadata = {
+    storageKey?: string;
+    mediaAssetId?: string;
+    expectedMimeType?: string;
+    expiresAtMs?: number;
+};
+
 const MAX_INLINE_RESPONSE_BYTES = 64 * 1024; // 64 KiB cap when no presigned upload URL is used
 const DEFAULT_CLIP_DURATION_SEC = 15;
-const MAX_CLIP_DURATION_SEC = 300;
+export const MAX_CLIP_DURATION_SEC = 180; // Live-only ceiling matching server 180s expiry window
+
+function cleanStr(value: unknown): string | undefined {
+    if (typeof value !== 'string') return undefined;
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function parseTimestampMs(raw: unknown): number | undefined {
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+        // Accept both Unix seconds (< 1e11) and Unix milliseconds (>= 1e11)
+        return raw < 1e11 ? Math.round(raw * 1000) : Math.round(raw);
+    }
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+        const trimmed = raw.trim();
+        if (/^\d+(\.\d+)?$/.test(trimmed)) {
+            const num = Number(trimmed);
+            if (Number.isFinite(num) && num > 0) {
+                return num < 1e11 ? Math.round(num * 1000) : Math.round(num);
+            }
+        }
+        const parsed = Date.parse(trimmed);
+        if (Number.isFinite(parsed)) {
+            return parsed;
+        }
+    }
+    return undefined;
+}
+
+/**
+ * Extracts strict media ownership, expected MIME, and expiry deadline metadata
+ * from both top-level job fields and nested `context_metadata` / `contextMetadata`.
+ */
+export function extractMediaMetadata(raw: Record<string, unknown>): ExtractedMediaMetadata {
+    const data = raw as MediaJobData;
+    const nested =
+        (data.context_metadata && typeof data.context_metadata === 'object' ? data.context_metadata : undefined) ||
+        (data.contextMetadata && typeof data.contextMetadata === 'object' ? data.contextMetadata : undefined);
+
+    const storageKey =
+        cleanStr(data.storageKey) ||
+        cleanStr(data.storage_key) ||
+        cleanStr(nested?.storageKey) ||
+        cleanStr(nested?.storage_key);
+
+    const mediaAssetId =
+        cleanStr(data.mediaAssetId) ||
+        cleanStr(data.media_asset_id) ||
+        cleanStr(nested?.mediaAssetId) ||
+        cleanStr(nested?.media_asset_id);
+
+    const expectedMimeType =
+        cleanStr(data.expectedMimeType) ||
+        cleanStr(data.expected_mime_type) ||
+        cleanStr(nested?.expectedMimeType) ||
+        cleanStr(nested?.expected_mime_type);
+
+    const expiresAtMs =
+        parseTimestampMs(data.expires_at) ??
+        parseTimestampMs(data.expiresAt) ??
+        parseTimestampMs(nested?.expires_at) ??
+        parseTimestampMs(nested?.expiresAt);
+
+    return {
+        storageKey,
+        mediaAssetId,
+        expectedMimeType,
+        expiresAtMs,
+    };
+}
+
+function isNonImageHtmlBody(responseContentType: string | undefined, payloadBuffer: Buffer): boolean {
+    const normalizedType = (responseContentType || '').trim().toLowerCase();
+    if (
+        normalizedType.startsWith('text/html') ||
+        normalizedType.startsWith('application/xhtml') ||
+        normalizedType.startsWith('text/xml')
+    ) {
+        return true;
+    }
+
+    const head = payloadBuffer
+        .subarray(0, 256)
+        .toString('utf8')
+        .trimStart()
+        .toLowerCase();
+    return (
+        head.startsWith('<!doctype html') ||
+        head.startsWith('<html') ||
+        head.startsWith('<head') ||
+        head.startsWith('<body') ||
+        head.startsWith('<title') ||
+        head.startsWith('<?xml')
+    );
+}
 
 function resolveClipDurationSec(data: MediaJobData): number {
     if (typeof data.durationSec === 'number' && Number.isFinite(data.durationSec) && data.durationSec > 0) {
@@ -79,12 +204,16 @@ async function uploadToPresignedUrl(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-        const headers: Record<string, string> = {
-            ...(uploadHeaders || {}),
-        };
-        if (!Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) {
-            headers['Content-Type'] = contentType;
+        const headers: Record<string, string> = {};
+        if (uploadHeaders) {
+            for (const [k, v] of Object.entries(uploadHeaders)) {
+                // Always enforce exact resolved Content-Type below (avoid case-variant duplicates)
+                if (k.toLowerCase() !== 'content-type' && k.toLowerCase() !== 'content-length') {
+                    headers[k] = v;
+                }
+            }
         }
+        headers['Content-Type'] = contentType;
         headers['Content-Length'] = String(payload.length);
 
         const res = await fetch(uploadUrl, {
@@ -118,18 +247,43 @@ async function uploadToPresignedUrl(
 
 async function executeHttpAssetJob(
     eventType: 'CAMERA_SNAPSHOT' | 'LOCAL_FETCH',
-    data: MediaJobData,
+    raw: Record<string, unknown>,
     ctx: RelayJobContext,
 ): Promise<AckPayload> {
     const startMs = Date.now();
+    const data = raw as MediaJobData;
     const capability = eventType === 'CAMERA_SNAPSHOT' ? 'camera.snapshot' : 'local.http';
-    const jobId = typeof data.jobId === 'string' && data.jobId.trim() ? data.jobId.trim() : undefined;
+    const jobId = cleanStr(data.jobId);
+    const meta = extractMediaMetadata(raw);
+
+    const mediaMeta = {
+        storageKey: meta.storageKey,
+        mediaAssetId: meta.mediaAssetId,
+    };
+
+    // Enforce live-only expires_at deadline before starting work
+    if (meta.expiresAtMs !== undefined && Date.now() >= meta.expiresAtMs) {
+        const error = `${eventType} deadline (expires_at) already elapsed before execution.`;
+        logger.warn(`✗ ${eventType} [${jobId || 'adhoc'}] ${error}`);
+        return {
+            jobId,
+            capability,
+            ...mediaMeta,
+            status: 'FAILED',
+            success: false,
+            errorCode: 'JOB_EXPIRED',
+            error,
+            latencyMs: Date.now() - startMs,
+        };
+    }
+
     const rawUrl = (data.snapshotUrl || data.cameraUrl || data.targetUrl || data.url || '').trim();
 
     if (!rawUrl) {
         return {
             jobId,
             capability,
+            ...mediaMeta,
             status: 'FAILED',
             success: false,
             errorCode: 'INVALID_URL',
@@ -144,6 +298,7 @@ async function executeHttpAssetJob(
         return {
             jobId,
             capability,
+            ...mediaMeta,
             status: 'FAILED',
             success: false,
             errorCode: urlCheck.errorCode,
@@ -163,6 +318,7 @@ async function executeHttpAssetJob(
         return {
             jobId,
             capability,
+            ...mediaMeta,
             targetHost,
             targetPort,
             status: 'FAILED',
@@ -174,10 +330,30 @@ async function executeHttpAssetJob(
     }
 
     const method = (data.method || 'GET').trim().toUpperCase();
-    const timeoutMs =
+    const baseTimeoutMs =
         typeof data.timeoutMs === 'number' && data.timeoutMs >= 1000 && data.timeoutMs <= 300000
             ? data.timeoutMs
             : ctx.config.mediaTimeoutMs;
+
+    const remainingBeforeFetch = meta.expiresAtMs !== undefined ? meta.expiresAtMs - Date.now() : undefined;
+    if (remainingBeforeFetch !== undefined && remainingBeforeFetch <= 0) {
+        return {
+            jobId,
+            capability,
+            ...mediaMeta,
+            targetHost,
+            targetPort,
+            status: 'FAILED',
+            success: false,
+            errorCode: 'JOB_EXPIRED',
+            error: `${eventType} deadline (expires_at) elapsed before fetch.`,
+            latencyMs: Date.now() - startMs,
+        };
+    }
+    const fetchTimeoutMs =
+        remainingBeforeFetch !== undefined
+            ? Math.min(baseTimeoutMs, Math.max(500, remainingBeforeFetch))
+            : baseTimeoutMs;
 
     logger.info(`→ ${eventType} [${jobId || 'adhoc'}] ${method} ${urlCheck.redactedUrl}`);
 
@@ -193,7 +369,7 @@ async function executeHttpAssetJob(
     }
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const timer = setTimeout(() => controller.abort(), fetchTimeoutMs);
 
     try {
         const res = await fetch(urlCheck.fetchUrl, {
@@ -204,10 +380,11 @@ async function executeHttpAssetJob(
         });
         clearTimeout(timer);
 
-        const contentType =
-            data.contentType ||
-            res.headers.get('content-type')?.split(';')[0]?.trim() ||
-            (eventType === 'CAMERA_SNAPSHOT' ? 'image/jpeg' : 'application/octet-stream');
+        const responseContentType = res.headers.get('content-type')?.split(';')[0]?.trim();
+        const resolvedContentType =
+            meta.expectedMimeType ||
+            cleanStr(data.contentType) ||
+            (eventType === 'CAMERA_SNAPSHOT' ? 'image/jpeg' : responseContentType || 'application/octet-stream');
 
         const arrayBuf = await res.arrayBuffer();
         const payloadBuffer = Buffer.from(arrayBuf);
@@ -218,6 +395,7 @@ async function executeHttpAssetJob(
             return {
                 jobId,
                 capability,
+                ...mediaMeta,
                 targetHost,
                 targetPort,
                 httpStatus: res.status,
@@ -229,19 +407,63 @@ async function executeHttpAssetJob(
             };
         }
 
+        // Reject HTML/XML error pages disguised as HTTP 200 when expecting an image
+        if (resolvedContentType.toLowerCase().startsWith('image/') && isNonImageHtmlBody(responseContentType, payloadBuffer)) {
+            const errMsg = `Camera endpoint ${urlCheck.redactedUrl} returned non-image HTML/XML body instead of ${resolvedContentType}.`;
+            logger.error(`✗ ${eventType} [${jobId || 'adhoc'}] ${errMsg}`);
+            return {
+                jobId,
+                capability,
+                ...mediaMeta,
+                targetHost,
+                targetPort,
+                httpStatus: res.status,
+                status: 'FAILED',
+                success: false,
+                errorCode: 'INVALID_MEDIA_RESPONSE',
+                error: errMsg,
+                latencyMs: Date.now() - startMs,
+            };
+        }
+
         if (data.uploadUrl) {
+            const remainingBeforeUpload = meta.expiresAtMs !== undefined ? meta.expiresAtMs - Date.now() : undefined;
+            if (remainingBeforeUpload !== undefined && remainingBeforeUpload <= 0) {
+                const errMsg = `${eventType} deadline (expires_at) elapsed before presigned upload.`;
+                logger.warn(`✗ ${eventType} [${jobId || 'adhoc'}] ${errMsg}`);
+                return {
+                    jobId,
+                    capability,
+                    ...mediaMeta,
+                    targetHost,
+                    targetPort,
+                    httpStatus: res.status,
+                    status: 'FAILED',
+                    success: false,
+                    errorCode: 'JOB_EXPIRED',
+                    error: errMsg,
+                    latencyMs: Date.now() - startMs,
+                };
+            }
+
+            const uploadTimeoutMs =
+                remainingBeforeUpload !== undefined
+                    ? Math.min(baseTimeoutMs, Math.max(1000, remainingBeforeUpload))
+                    : baseTimeoutMs;
+
             const uploadResult = await uploadToPresignedUrl(
                 data.uploadUrl,
                 payloadBuffer,
-                contentType,
+                resolvedContentType,
                 data.uploadHeaders,
-                timeoutMs,
+                uploadTimeoutMs,
             );
             if (!uploadResult.ok) {
                 logger.error(`✗ ${eventType} [${jobId || 'adhoc'}] ${uploadResult.error}`);
                 return {
                     jobId,
                     capability,
+                    ...mediaMeta,
                     targetHost,
                     targetPort,
                     httpStatus: res.status,
@@ -255,16 +477,16 @@ async function executeHttpAssetJob(
 
             const latencyMs = Date.now() - startMs;
             logger.info(
-                `✓ ${eventType} [${jobId || 'adhoc'}] uploaded ${uploadResult.bytesUploaded} bytes (${contentType}) to object storage in ${latencyMs}ms`,
+                `✓ ${eventType} [${jobId || 'adhoc'}] uploaded ${uploadResult.bytesUploaded} bytes (${resolvedContentType}) to object storage in ${latencyMs}ms`,
             );
             return {
                 jobId,
                 capability,
+                ...mediaMeta,
                 targetHost,
                 targetPort,
                 httpStatus: res.status,
-                storageKey: data.storageKey,
-                contentType,
+                contentType: resolvedContentType,
                 bytesUploaded: uploadResult.bytesUploaded,
                 latencyMs,
                 status: 'COMPLETED',
@@ -286,10 +508,11 @@ async function executeHttpAssetJob(
         return {
             jobId,
             capability,
+            ...mediaMeta,
             targetHost,
             targetPort,
             httpStatus: res.status,
-            contentType,
+            contentType: resolvedContentType,
             bytesSent: payloadBuffer.length,
             responseBody,
             latencyMs,
@@ -305,6 +528,7 @@ async function executeHttpAssetJob(
         return {
             jobId,
             capability,
+            ...mediaMeta,
             targetHost,
             targetPort,
             status: 'FAILED',
@@ -316,10 +540,33 @@ async function executeHttpAssetJob(
     }
 }
 
-async function executeCameraClipJob(data: MediaJobData, ctx: RelayJobContext): Promise<AckPayload> {
+async function executeCameraClipJob(raw: Record<string, unknown>, ctx: RelayJobContext): Promise<AckPayload> {
     const startMs = Date.now();
+    const data = raw as MediaJobData;
     const capability = 'camera.clip';
-    const jobId = typeof data.jobId === 'string' && data.jobId.trim() ? data.jobId.trim() : undefined;
+    const jobId = cleanStr(data.jobId);
+    const meta = extractMediaMetadata(raw);
+
+    const mediaMeta = {
+        storageKey: meta.storageKey,
+        mediaAssetId: meta.mediaAssetId,
+    };
+
+    // Enforce live-only expires_at deadline before starting work
+    if (meta.expiresAtMs !== undefined && Date.now() >= meta.expiresAtMs) {
+        const error = 'CAMERA_CLIP deadline (expires_at) already elapsed before execution.';
+        logger.warn(`✗ CAMERA_CLIP [${jobId || 'adhoc'}] ${error}`);
+        return {
+            jobId,
+            capability,
+            ...mediaMeta,
+            status: 'FAILED',
+            success: false,
+            errorCode: 'JOB_EXPIRED',
+            error,
+            latencyMs: Date.now() - startMs,
+        };
+    }
 
     if (!ctx.config.hasFfmpeg) {
         const error = 'ffmpeg is not installed on this relay host. Use the official Docker image or install ffmpeg.';
@@ -327,6 +574,7 @@ async function executeCameraClipJob(data: MediaJobData, ctx: RelayJobContext): P
         return {
             jobId,
             capability,
+            ...mediaMeta,
             status: 'FAILED',
             success: false,
             errorCode: 'DEPENDENCY_MISSING',
@@ -340,6 +588,7 @@ async function executeCameraClipJob(data: MediaJobData, ctx: RelayJobContext): P
         return {
             jobId,
             capability,
+            ...mediaMeta,
             status: 'FAILED',
             success: false,
             errorCode: 'INVALID_URL',
@@ -354,6 +603,7 @@ async function executeCameraClipJob(data: MediaJobData, ctx: RelayJobContext): P
         return {
             jobId,
             capability,
+            ...mediaMeta,
             status: 'FAILED',
             success: false,
             errorCode: urlCheck.errorCode,
@@ -375,6 +625,7 @@ async function executeCameraClipJob(data: MediaJobData, ctx: RelayJobContext): P
         return {
             jobId,
             capability,
+            ...mediaMeta,
             targetHost,
             targetPort,
             status: 'FAILED',
@@ -390,6 +641,7 @@ async function executeCameraClipJob(data: MediaJobData, ctx: RelayJobContext): P
         return {
             jobId,
             capability,
+            ...mediaMeta,
             targetHost,
             targetPort,
             status: 'FAILED',
@@ -409,7 +661,36 @@ async function executeCameraClipJob(data: MediaJobData, ctx: RelayJobContext): P
         inputUrl = withCreds.toString();
     }
 
-    const durationSec = resolveClipDurationSec(data);
+    let durationSec = resolveClipDurationSec(data);
+    let captureTimeoutMs =
+        typeof data.timeoutMs === 'number' && data.timeoutMs >= 5000 && data.timeoutMs <= 600000
+            ? data.timeoutMs
+            : Math.max(ctx.config.mediaTimeoutMs, (durationSec + 30) * 1000);
+
+    // Clamp clip duration & capture timeout to remaining live-only deadline window
+    if (meta.expiresAtMs !== undefined) {
+        const remainingMs = meta.expiresAtMs - Date.now();
+        if (remainingMs <= 1500) {
+            return {
+                jobId,
+                capability,
+                ...mediaMeta,
+                targetHost,
+                targetPort,
+                status: 'FAILED',
+                success: false,
+                errorCode: 'JOB_EXPIRED',
+                error: 'Insufficient time remaining before CAMERA_CLIP deadline (expires_at).',
+                latencyMs: Date.now() - startMs,
+            };
+        }
+        const uploadHeadroomMs = Math.min(5000, Math.floor(remainingMs * 0.2));
+        const maxCaptureWindowMs = Math.max(1000, remainingMs - uploadHeadroomMs);
+        const maxAllowedDurationSec = Math.max(1, Math.floor(maxCaptureWindowMs / 1000));
+        durationSec = Math.min(durationSec, maxAllowedDurationSec);
+        captureTimeoutMs = Math.min(captureTimeoutMs, maxCaptureWindowMs);
+    }
+
     const transcodeH264 = Boolean(data.transcodeH264);
     const tempFilePath = path.join(
         os.tmpdir(),
@@ -437,18 +718,13 @@ async function executeCameraClipJob(data: MediaJobData, ctx: RelayJobContext): P
 
     args.push('-movflags', '+faststart', '-f', 'mp4', tempFilePath);
 
-    const timeoutMs =
-        typeof data.timeoutMs === 'number' && data.timeoutMs >= 5000 && data.timeoutMs <= 600000
-            ? data.timeoutMs
-            : Math.max(ctx.config.mediaTimeoutMs, (durationSec + 30) * 1000);
-
     logger.info(
         `→ CAMERA_CLIP [${jobId || 'adhoc'}] capturing ${durationSec}s (${transcodeH264 ? 'transcode=h264' : 'copy'}) from ${urlCheck.redactedUrl}`,
     );
 
     try {
         const captureStartMs = Date.now();
-        await runFfmpeg(args, timeoutMs);
+        await runFfmpeg(args, captureTimeoutMs);
         const durationMs = Date.now() - captureStartMs;
 
         const fileBuffer = await fs.promises.readFile(tempFilePath);
@@ -456,6 +732,7 @@ async function executeCameraClipJob(data: MediaJobData, ctx: RelayJobContext): P
             return {
                 jobId,
                 capability,
+                ...mediaMeta,
                 targetHost,
                 targetPort,
                 status: 'FAILED',
@@ -466,13 +743,37 @@ async function executeCameraClipJob(data: MediaJobData, ctx: RelayJobContext): P
             };
         }
 
-        const contentType = data.contentType || 'video/mp4';
+        // Re-check expiry deadline immediately before presigned PUT upload
+        const remainingForUpload = meta.expiresAtMs !== undefined ? meta.expiresAtMs - Date.now() : undefined;
+        if (remainingForUpload !== undefined && remainingForUpload <= 0) {
+            const error = 'CAMERA_CLIP deadline (expires_at) elapsed before presigned upload.';
+            logger.warn(`✗ CAMERA_CLIP [${jobId || 'adhoc'}] ${error}`);
+            return {
+                jobId,
+                capability,
+                ...mediaMeta,
+                targetHost,
+                targetPort,
+                status: 'FAILED',
+                success: false,
+                errorCode: 'JOB_EXPIRED',
+                error,
+                latencyMs: Date.now() - startMs,
+            };
+        }
+
+        const resolvedContentType = meta.expectedMimeType || cleanStr(data.contentType) || 'video/mp4';
+        const uploadTimeoutMs =
+            remainingForUpload !== undefined
+                ? Math.min(Math.max(30000, captureTimeoutMs), Math.max(1000, remainingForUpload))
+                : Math.max(30000, captureTimeoutMs);
+
         const uploadResult = await uploadToPresignedUrl(
             data.uploadUrl,
             fileBuffer,
-            contentType,
+            resolvedContentType,
             data.uploadHeaders,
-            Math.max(30000, timeoutMs),
+            uploadTimeoutMs,
         );
 
         if (!uploadResult.ok) {
@@ -480,6 +781,7 @@ async function executeCameraClipJob(data: MediaJobData, ctx: RelayJobContext): P
             return {
                 jobId,
                 capability,
+                ...mediaMeta,
                 targetHost,
                 targetPort,
                 status: 'FAILED',
@@ -492,15 +794,15 @@ async function executeCameraClipJob(data: MediaJobData, ctx: RelayJobContext): P
 
         const latencyMs = Date.now() - startMs;
         logger.info(
-            `✓ CAMERA_CLIP [${jobId || 'adhoc'}] captured & uploaded ${uploadResult.bytesUploaded} bytes to object storage in ${latencyMs}ms`,
+            `✓ CAMERA_CLIP [${jobId || 'adhoc'}] captured & uploaded ${uploadResult.bytesUploaded} bytes (${resolvedContentType}) to object storage in ${latencyMs}ms`,
         );
         return {
             jobId,
             capability,
+            ...mediaMeta,
             targetHost,
             targetPort,
-            storageKey: data.storageKey,
-            contentType,
+            contentType: resolvedContentType,
             bytesUploaded: uploadResult.bytesUploaded,
             durationMs,
             latencyMs,
@@ -514,6 +816,7 @@ async function executeCameraClipJob(data: MediaJobData, ctx: RelayJobContext): P
         return {
             jobId,
             capability,
+            ...mediaMeta,
             targetHost,
             targetPort,
             status: 'FAILED',
@@ -582,11 +885,10 @@ export async function handleMediaJob(
     raw: Record<string, unknown>,
     ctx: RelayJobContext,
 ): Promise<AckPayload> {
-    const data = raw as MediaJobData;
     return ctx.mediaQueue.enqueue(() => {
         if (eventType === 'CAMERA_CLIP') {
-            return executeCameraClipJob(data, ctx);
+            return executeCameraClipJob(raw, ctx);
         }
-        return executeHttpAssetJob(eventType === 'CAMERA_SNAPSHOT' ? 'CAMERA_SNAPSHOT' : 'LOCAL_FETCH', data, ctx);
+        return executeHttpAssetJob(eventType === 'CAMERA_SNAPSHOT' ? 'CAMERA_SNAPSHOT' : 'LOCAL_FETCH', raw, ctx);
     });
 }

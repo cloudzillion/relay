@@ -29,6 +29,8 @@ export type AckPayload = {
     jobId?: string;
     capability?: string;
     printerId?: string;
+    hardwareDeviceId?: string;
+    targetDeviceId?: string;
     lane?: string;
     targetHost?: string;
     targetPort?: number;
@@ -39,6 +41,7 @@ export type AckPayload = {
 
     // Optional media / object storage upload metadata
     storageKey?: string;
+    mediaAssetId?: string;
     contentType?: string;
     bytesUploaded?: number;
     durationMs?: number;
@@ -53,17 +56,16 @@ export type AckPayload = {
 
 const ACK_TIMEOUT_MS = 10000;
 
-export async function sendAck(config: RelayConfig, payload: AckPayload): Promise<boolean> {
+export function buildAckBody(config: Pick<RelayConfig, 'version'>, payload: AckPayload): Record<string, unknown> {
     const body: Record<string, unknown> = {
         status: payload.status,
         success: payload.success,
         printedBy: payload.printedBy || `CLOUDZILLION_RELAY_V${config.version}`,
     };
 
-    // Preserve pieceId / pieceIds only when pieceId is actually present (never emit [null])
+    // Emit ONLY singular pieceId when present (never co-send pieceId + pieceIds to avoid CONFLICTING_ACK_IDENTIFIERS)
     if (payload.pieceId) {
         body.pieceId = payload.pieceId;
-        body.pieceIds = payload.pieceIds && payload.pieceIds.length > 0 ? payload.pieceIds : [payload.pieceId];
     } else if (payload.pieceIds && payload.pieceIds.length > 0) {
         body.pieceIds = payload.pieceIds;
     }
@@ -79,6 +81,8 @@ export async function sendAck(config: RelayConfig, payload: AckPayload): Promise
         'jobId',
         'capability',
         'printerId',
+        'hardwareDeviceId',
+        'targetDeviceId',
         'lane',
         'targetHost',
         'targetPort',
@@ -87,6 +91,7 @@ export async function sendAck(config: RelayConfig, payload: AckPayload): Promise
         'latencyMs',
         'errorCode',
         'storageKey',
+        'mediaAssetId',
         'contentType',
         'bytesUploaded',
         'durationMs',
@@ -100,6 +105,12 @@ export async function sendAck(config: RelayConfig, payload: AckPayload): Promise
             body[key] = payload[key];
         }
     }
+
+    return body;
+}
+
+export async function sendAck(config: RelayConfig, payload: AckPayload): Promise<boolean> {
+    const body = buildAckBody(config, payload);
 
     const ackUrl = `${config.serverUrl}/api/stations/${config.stationId}/ack`;
     const serialized = JSON.stringify(body);

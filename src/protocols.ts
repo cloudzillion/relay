@@ -10,6 +10,8 @@ export type TestPrintContext = {
     printerId?: string;
     lane?: string;
     printerName?: string;
+    impactMode?: boolean;
+    columns?: number;
     relayVersion: string;
     timestamp?: string;
 };
@@ -102,6 +104,35 @@ export function decodePrintPayload(job: {
     return null;
 }
 
+function fitLineToColumns(line: string, maxCols?: number): string[] {
+    if (!maxCols || maxCols <= 0 || line.length <= maxCols) {
+        return [line];
+    }
+    const wrapped: string[] = [];
+    let rest = line;
+    while (rest.length > maxCols) {
+        wrapped.push(rest.slice(0, maxCols));
+        rest = rest.slice(maxCols);
+    }
+    if (rest.length > 0) {
+        wrapped.push(rest);
+    }
+    return wrapped;
+}
+
+function formatBlock(lines: Array<string | null | undefined>, maxCols: number | undefined, eol = '\n'): string {
+    const out: string[] = [];
+    for (const line of lines) {
+        if (line === null || line === undefined) continue;
+        if (line === '') {
+            out.push('');
+            continue;
+        }
+        out.push(...fitLineToColumns(line, maxCols));
+    }
+    return out.join(eol) + eol;
+}
+
 /**
  * Generates protocol-compatible raw command bytes for a TEST_PRINT slip when the backend
  * dispatches a TEST_PRINT job without pre-rendered raw command bytes.
@@ -109,10 +140,27 @@ export function decodePrintPayload(job: {
 export function buildTestPrintBuffer(ctx: TestPrintContext): Buffer {
     const ts = ctx.timestamp || new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
     const target = `${ctx.host}:${ctx.port}`;
-    const divider = '----------------------------------------\n';
-    const laneLine = ctx.lane ? `Lane:     ${ctx.lane}\n` : '';
-    const nameLine = ctx.printerName ? `Printer:  ${ctx.printerName}\n` : '';
-    const idLine = ctx.printerId ? `ID:       ${ctx.printerId}\n` : '';
+    const maxCols =
+        typeof ctx.columns === 'number' && ctx.columns > 0
+            ? ctx.columns
+            : ctx.impactMode
+              ? 40
+              : undefined;
+    const dividerWidth = maxCols ? Math.min(maxCols, 40) : 40;
+    const divider = '-'.repeat(dividerWidth);
+
+    const detailLines = [
+        divider,
+        `Relay:    cloudzillion-relay v${ctx.relayVersion}`,
+        `Station:  ${ctx.stationId}`,
+        ctx.printerName ? `Printer:  ${ctx.printerName}` : null,
+        ctx.lane ? `Lane:     ${ctx.lane}` : null,
+        ctx.printerId ? `ID:       ${ctx.printerId}` : null,
+        `Target:   ${target}`,
+        `Protocol: ${ctx.protocol === 'escpos' ? 'ESC/POS' : ctx.protocol.toUpperCase()}`,
+        `Time:     ${ts}`,
+        divider,
+    ];
 
     if (ctx.protocol === 'starprnt' || ctx.protocol === 'star_line') {
         // StarPRNT / Star Line Mode (e.g. Star TSP100IV)
@@ -121,20 +169,10 @@ export function buildTestPrintBuffer(ctx: TestPrintContext): Buffer {
             Buffer.from([0x1b, 0x40]), // ESC @ Initialize
             Buffer.from([0x1b, 0x1d, 0x61, 0x01]), // ESC GS a 1 Center align
             Buffer.from([0x1b, 0x45]), // ESC E Emphasized ON
-            Buffer.from('CLOUDZILLION RELAY TEST\n', 'ascii'),
+            Buffer.from(formatBlock(['CLOUDZILLION RELAY TEST'], maxCols), 'ascii'),
             Buffer.from([0x1b, 0x46]), // ESC F Emphasized OFF
             Buffer.from([0x1b, 0x1d, 0x61, 0x00]), // ESC GS a 0 Left align
-            Buffer.from(divider, 'ascii'),
-            Buffer.from(`Relay:    cloudzillion-relay v${ctx.relayVersion}\n`, 'ascii'),
-            Buffer.from(`Station:  ${ctx.stationId}\n`, 'ascii'),
-            Buffer.from(nameLine, 'ascii'),
-            Buffer.from(laneLine, 'ascii'),
-            Buffer.from(idLine, 'ascii'),
-            Buffer.from(`Target:   ${target}\n`, 'ascii'),
-            Buffer.from(`Protocol: ${ctx.protocol.toUpperCase()}\n`, 'ascii'),
-            Buffer.from(`Time:     ${ts}\n`, 'ascii'),
-            Buffer.from(divider, 'ascii'),
-            Buffer.from('Status:   CONNECTION OK\n\n', 'ascii'),
+            Buffer.from(formatBlock([...detailLines, 'Status:   CONNECTION OK', ''], maxCols), 'ascii'),
             Buffer.from([0x1b, 0x64, 0x02]), // ESC d 2: Star feed to cutter & partial cut
         ];
         return Buffer.concat(parts);
@@ -158,47 +196,20 @@ export function buildTestPrintBuffer(ctx: TestPrintContext): Buffer {
     }
 
     if (ctx.protocol === 'raw' || ctx.protocol === 'ipp') {
-        const text = [
-            'CLOUDZILLION RELAY TEST',
-            '----------------------------------------',
-            `Relay:    cloudzillion-relay v${ctx.relayVersion}`,
-            `Station:  ${ctx.stationId}`,
-            ctx.printerName ? `Printer:  ${ctx.printerName}` : '',
-            ctx.lane ? `Lane:     ${ctx.lane}` : '',
-            ctx.printerId ? `ID:       ${ctx.printerId}` : '',
-            `Target:   ${target}`,
-            `Protocol: ${ctx.protocol.toUpperCase()}`,
-            `Time:     ${ts}`,
-            '----------------------------------------',
-            'Status:   CONNECTION OK',
-            '',
-            '',
-        ]
-            .filter((line) => line !== undefined)
-            .join('\r\n');
+        const text = formatBlock(['CLOUDZILLION RELAY TEST', ...detailLines, 'Status:   CONNECTION OK', ''], maxCols, '\r\n');
         return Buffer.from(text, 'ascii');
     }
 
     // Default: ESC/POS (e.g. Epson TM-U220B impact & standard thermal printers)
-    // ESC @ (init), ESC a 1 (center), ESC E 1/0 (bold), ESC d 4 (feed 4 lines), GS V 66 0 (partial cut)
+    // Impact-safe commands only: ESC @ (init), ESC a (align), ESC E (bold), ESC d 4 (feed), GS V 66 0 (partial cut)
     const parts: Buffer[] = [
         Buffer.from([0x1b, 0x40]), // ESC @ Initialize
         Buffer.from([0x1b, 0x61, 0x01]), // ESC a 1 Center align
         Buffer.from([0x1b, 0x45, 0x01]), // ESC E 1 Bold ON
-        Buffer.from('CLOUDZILLION RELAY TEST\n', 'ascii'),
+        Buffer.from(formatBlock(['CLOUDZILLION RELAY TEST'], maxCols), 'ascii'),
         Buffer.from([0x1b, 0x45, 0x00]), // ESC E 0 Bold OFF
         Buffer.from([0x1b, 0x61, 0x00]), // ESC a 0 Left align
-        Buffer.from(divider, 'ascii'),
-        Buffer.from(`Relay:    cloudzillion-relay v${ctx.relayVersion}\n`, 'ascii'),
-        Buffer.from(`Station:  ${ctx.stationId}\n`, 'ascii'),
-        Buffer.from(nameLine, 'ascii'),
-        Buffer.from(laneLine, 'ascii'),
-        Buffer.from(idLine, 'ascii'),
-        Buffer.from(`Target:   ${target}\n`, 'ascii'),
-        Buffer.from('Protocol: ESC/POS\n', 'ascii'),
-        Buffer.from(`Time:     ${ts}\n`, 'ascii'),
-        Buffer.from(divider, 'ascii'),
-        Buffer.from('Status:   CONNECTION OK\n', 'ascii'),
+        Buffer.from(formatBlock([...detailLines, 'Status:   CONNECTION OK'], maxCols), 'ascii'),
         Buffer.from([0x1b, 0x64, 0x04]), // ESC d 4 Feed 4 lines
         Buffer.from([0x1d, 0x56, 0x42, 0x00]), // GS V 66 0 Feed and partial cut
     ];

@@ -16,6 +16,7 @@ export type JobEventType =
     | 'TEST_PRINT'
     | 'RECEIPT_JOB'
     | 'TAG_JOB'
+    | 'TAG_ZPL'
     | 'CAMERA_SNAPSHOT'
     | 'CAMERA_CLIP'
     | 'LOCAL_FETCH'

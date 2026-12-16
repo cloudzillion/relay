@@ -9,6 +9,7 @@ export const CAPABILITY_HANDLERS: Record<JobEventType, CapabilityHandler> = {
     TEST_PRINT: handlePrintJob,
     RECEIPT_JOB: handlePrintJob,
     TAG_JOB: handlePrintJob,
+    TAG_ZPL: handlePrintJob,
     CAMERA_SNAPSHOT: handleMediaJob,
     CAMERA_CLIP: handleMediaJob,
     LOCAL_FETCH: handleMediaJob,
