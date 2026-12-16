@@ -117,37 +117,33 @@ export function loadConfig(): RelayConfig {
     const rawServerUrl =
         process.env.CLOUDZILLION_SERVER_URL ||
         process.env.CZ_SERVER_URL ||
-        process.env.CLOUD_BASE_URL ||
         DEFAULT_SERVER_URL;
 
     const stationId = (
         process.env.CLOUDZILLION_STATION_ID ||
         process.env.CZ_STATION_ID ||
-        process.env.STATION_ID ||
         ''
     ).trim();
 
     const stationKey = (
         process.env.CLOUDZILLION_STATION_KEY ||
         process.env.CZ_STATION_KEY ||
-        process.env.STATION_API_KEY ||
         ''
     ).trim();
 
     // Optional fallback printer target (dynamic dashboard routing takes precedence)
     const rawPrinterIp = (
-        process.env.CLOUDZILLION_PRINTER_IP ||
-        process.env.PRINTER_IP ||
+        process.env.CZ_PRINTER_IP || process.env.CLOUDZILLION_PRINTER_IP ||
         ''
     ).trim();
     const fallbackPrinterIp = rawPrinterIp.length > 0 ? rawPrinterIp : undefined;
 
     const fallbackPrinterPort = parseOptionalPort(
-        process.env.CLOUDZILLION_PRINTER_PORT || process.env.PRINTER_PORT,
+        process.env.CZ_PRINTER_PORT || process.env.CLOUDZILLION_PRINTER_PORT,
     );
 
     const reconnectIntervalMs = parsePositiveIntEnv(
-        process.env.CLOUDZILLION_RECONNECT_INTERVAL_MS || process.env.CZ_RECONNECT_INTERVAL_MS,
+        process.env.CZ_RECONNECT_INTERVAL_MS || process.env.CLOUDZILLION_RECONNECT_INTERVAL_MS,
         5000,
         500,
         300000,
@@ -157,45 +153,45 @@ export function loadConfig(): RelayConfig {
 
     // 70s silent watchdog stays safely under server RELAY_HEARTBEAT_STALE_MS (95s)
     const heartbeatWatchdogMs = parsePositiveIntEnv(
-        process.env.CLOUDZILLION_HEARTBEAT_WATCHDOG_MS || process.env.CZ_HEARTBEAT_WATCHDOG_MS,
+        process.env.CZ_HEARTBEAT_WATCHDOG_MS || process.env.CLOUDZILLION_HEARTBEAT_WATCHDOG_MS,
         70000,
         5000,
         90000,
     );
 
     const heartbeatIntervalMs = parsePositiveIntEnv(
-        process.env.CLOUDZILLION_HEARTBEAT_INTERVAL_MS || process.env.CZ_HEARTBEAT_INTERVAL_MS,
+        process.env.CZ_HEARTBEAT_INTERVAL_MS || process.env.CLOUDZILLION_HEARTBEAT_INTERVAL_MS,
         30000,
         5000,
         85000,
     );
 
     const rawHeartbeatUrl = (
-        process.env.CLOUDZILLION_HEARTBEAT_URL ||
         process.env.CZ_HEARTBEAT_URL ||
+        process.env.CLOUDZILLION_HEARTBEAT_URL ||
         ''
     ).trim();
     const heartbeatUrl = rawHeartbeatUrl.length > 0 ? rawHeartbeatUrl : undefined;
 
-    const logLevel = parseLogLevel(process.env.CLOUDZILLION_LOG_LEVEL || process.env.LOG_LEVEL);
+    const logLevel = parseLogLevel(process.env.CLOUDZILLION_LOG_LEVEL || process.env.CZ_LOG_LEVEL);
     setLogLevel(logLevel);
 
-    const printerTimeoutMs = parsePositiveIntEnv(process.env.PRINTER_TIMEOUT_MS, 8000, 500, 120000);
-    const mediaTimeoutMs = parsePositiveIntEnv(process.env.MEDIA_TIMEOUT_MS, 60000, 1000, 600000);
-    const maxConcurrentMediaJobs = parsePositiveIntEnv(process.env.MAX_CONCURRENT_MEDIA_JOBS, 2, 1, 16);
+    const printerTimeoutMs = parsePositiveIntEnv(process.env.CZ_PRINTER_TIMEOUT_MS || process.env.CLOUDZILLION_PRINTER_TIMEOUT_MS, 8000, 500, 120000);
+    const mediaTimeoutMs = parsePositiveIntEnv(process.env.CZ_MEDIA_TIMEOUT_MS || process.env.CLOUDZILLION_MEDIA_TIMEOUT_MS, 60000, 1000, 600000);
+    const maxConcurrentMediaJobs = parsePositiveIntEnv(process.env.CZ_MAX_CONCURRENT_MEDIA_JOBS || process.env.CLOUDZILLION_MAX_CONCURRENT_MEDIA_JOBS, 2, 1, 16);
 
     const allowLoopbackTargets = parseBooleanEnv(
-        process.env.ALLOW_LOOPBACK_TARGETS || process.env.ALLOW_LOOPBACK_PRINTERS,
+        process.env.CZ_ALLOW_LOOPBACK_TARGETS || process.env.CLOUDZILLION_ALLOW_LOOPBACK_TARGETS,
         false,
     );
     const allowNonLanTargets = parseBooleanEnv(
-        process.env.ALLOW_NON_LAN_TARGETS || process.env.ALLOW_NON_LAN_PRINTERS,
+        process.env.CZ_ALLOW_NON_LAN_TARGETS || process.env.CLOUDZILLION_ALLOW_NON_LAN_TARGETS,
         false,
     );
 
     if (!rawServerUrl || !stationId || !stationKey) {
         console.error(
-            '[Cloudzillion-Relay] FATAL: CZ_SERVER_URL (or CLOUDZILLION_SERVER_URL), CZ_STATION_ID, and CZ_STATION_KEY are required.',
+            '[Cloudzillion-Relay] FATAL: CZ_SERVER_URL, CZ_STATION_ID, and CZ_STATION_KEY are required.',
         );
         process.exit(1);
     }

@@ -8,17 +8,18 @@ No inbound firewall rules, port forwarding, or static public IP addresses are re
 
 ## Capabilities
 
-| Capability | SSE Event Types | Description |
-| --- | --- | --- |
-| **Multi-Printer Routing (`print.raw`)** | `PRINT_JOB`, `TEST_PRINT`, `RECEIPT_JOB`, `TAG_JOB` | Routes raw binary print payloads to multiple LAN printers (e.g., Receipt Printer + Tag Printer) with live dashboard IP/port/protocol updates—**no container restart required**. Supports `ESC/POS`, `StarPRNT` / `Star Line`, `ZPL`, `IPP`, and `raw` over TCP (default port `9100`) with per-target FIFO serialization queues. |
-| **Camera Snapshots (`camera.snapshot`)** | `CAMERA_SNAPSHOT` | Fetches still frames from local LAN HTTP camera endpoints and uploads directly to a backend-provided **presigned upload URL** in **object storage**, returning lightweight metadata to the backend API. |
-| **CCTV Clip Extraction (`camera.clip`)** | `CAMERA_CLIP` | Captures live RTSP streams (`-rtsp_transport tcp`) or NVR playback windows via `ffmpeg` (`-c copy -movflags +faststart` by default, with optional H.264 transcoding), uploads directly to **object storage** via a presigned upload URL, and deletes temporary files immediately after upload. |
-| **Local LAN HTTP Fetch (`local.http`)** | `LOCAL_FETCH` | Queries local LAN HTTP/HTTPS hardware endpoints (printer status pages, scales, local controllers) with optional presigned upload or bounded lightweight responses. |
-| **LAN Diagnostics (`lan.probe`)** | `LAN_PROBE` | Tests TCP port and HTTP reachability from inside the relay host/container to configured LAN devices, reporting exact latency and socket error codes (`ECONNREFUSED`, `ETIMEDOUT`, `EHOSTUNREACH`) back to the dashboard. |
+| Capability                               | SSE Event Types                                     | Description                                                                                                                                                                                                                                                                                                                     |
+| ---------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Multi-Printer Routing (`print.raw`)**  | `PRINT_JOB`, `TEST_PRINT`, `RECEIPT_JOB`, `TAG_JOB` | Routes raw binary print payloads to multiple LAN printers (e.g., Receipt Printer + Tag Printer) with live dashboard IP/port/protocol updates—**no container restart required**. Supports `ESC/POS`, `StarPRNT` / `Star Line`, `ZPL`, `IPP`, and `raw` over TCP (default port `9100`) with per-target FIFO serialization queues. |
+| **Camera Snapshots (`camera.snapshot`)** | `CAMERA_SNAPSHOT`                                   | Fetches still frames from local LAN HTTP camera endpoints and uploads directly to a backend-provided **presigned upload URL** in **object storage**, returning lightweight metadata to the backend API.                                                                                                                         |
+| **CCTV Clip Extraction (`camera.clip`)** | `CAMERA_CLIP`                                       | Captures live RTSP streams (`-rtsp_transport tcp`) or NVR playback windows via `ffmpeg` (`-c copy -movflags +faststart` by default, with optional H.264 transcoding), uploads directly to **object storage** via a presigned upload URL, and deletes temporary files immediately after upload.                                  |
+| **Local LAN HTTP Fetch (`local.http`)**  | `LOCAL_FETCH`                                       | Queries local LAN HTTP/HTTPS hardware endpoints (printer status pages, scales, local controllers) with optional presigned upload or bounded lightweight responses.                                                                                                                                                              |
+| **LAN Diagnostics (`lan.probe`)**        | `LAN_PROBE`                                         | Tests TCP port and HTTP reachability from inside the relay host/container to configured LAN devices, reporting exact latency and socket error codes (`ECONNREFUSED`, `ETIMEDOUT`, `EHOSTUNREACH`) back to the dashboard.                                                                                                        |
 
 ### Built-In Reliability & Security
+
 - **Zero-Restart Printer Configuration:** Receives live printer updates via SSE config events (`CONNECTED`, `STATION_CONFIG`, `CONFIG_UPDATE`, `PRINTER_CONFIG`) and per-job target metadata.
-- **Isolated Execution Queues:** Per-`host:port` FIFO queues prevent concurrent port `9100` socket collisions on the same printer while allowing multiple printers on the LAN to print simultaneously. Heavy media/video jobs run in a separate bounded worker queue (`MAX_CONCURRENT_MEDIA_JOBS`, default `2`) so video capture never delays POS printing.
+- **Isolated Execution Queues:** Per-`host:port` FIFO queues prevent concurrent port `9100` socket collisions on the same printer while allowing multiple printers on the LAN to print simultaneously. Heavy media/video jobs run in a separate bounded worker queue (max `CZ_MAX_CONCURRENT_MEDIA_JOBS` jobs concurrently; default `2`) so video capture never delays POS printing.
 - **Job Deduplication:** Tracks recently processed `jobId`s (LRU cache of 500 entries) so SSE reconnect replays never double-print receipts or tags.
 - **LAN SSRF Guardrails & Credential Redaction:** Restricts dynamic LAN targets to private RFC 1918 networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) and `.local` hosts by default, and masks embedded credentials (`rtsp://user:pass@...` -> `rtsp://***:***@...`) in all logs and error acknowledgments.
 
@@ -49,7 +50,7 @@ flowchart TD
 
 The official multi-architecture Docker image (`ghcr.io/cloudzillion/relay:latest`) supports `linux/amd64` and `linux/arm64`, bundles `ffmpeg` for CCTV clip extraction, and uses standard Docker **bridge** networking across **macOS**, **Ubuntu / Debian**, and **Windows 11** (`--network host` is not required).
 
-> **Note:** You do **not** need to pass `PRINTER_IP` or `PRINTER_PORT` when starting Docker. Manage all printer IPs, ports, and protocols directly in the Cloudzillion dashboard—changes take effect immediately.
+> **Note:** You do **not** need to pass `CZ_PRINTER_IP` or `CZ_PRINTER_PORT` when starting Docker. Manage all printer IPs, ports, and protocols directly in the Cloudzillion dashboard—changes take effect immediately.
 
 ### Option A: `docker run`
 
@@ -92,7 +93,6 @@ docker logs -f cloudzillion-relay
 ### Option B: Docker Compose (All Platforms)
 
 1. Download `docker-compose.yml`:
-
    - **macOS / Ubuntu / Debian (`bash` / `zsh`):**
      ```bash
      curl -fsSLO https://raw.githubusercontent.com/cloudzillion/relay/main/docker-compose.yml
@@ -108,7 +108,7 @@ docker logs -f cloudzillion-relay
    CZ_SERVER_URL=https://cloudzillion.com
    CZ_STATION_ID=00000000-0000-0000-0000-000000000000
    CZ_STATION_KEY=your_raw_station_secret_here
-   LOG_LEVEL=info
+   CZ_LOG_LEVEL=info
    ```
 
 3. Start the container:
@@ -135,20 +135,20 @@ Then run `docker run` or `docker compose up -d` using the commands above.
 
 All `CZ_*` variables also accept `CLOUDZILLION_*` aliases so existing store deployments continue working without edits.
 
-| Variable | Fallback Aliases | Required | Default | Description |
-| --- | --- | --- | --- | --- |
-| `CZ_STATION_ID` | `CLOUDZILLION_STATION_ID`, `STATION_ID` | **Yes** | — | UUID of the registered Cloudzillion station. |
-| `CZ_STATION_KEY` | `CLOUDZILLION_STATION_KEY`, `STATION_API_KEY` | **Yes** | — | Station authentication secret. |
-| `CZ_SERVER_URL` | `CLOUDZILLION_SERVER_URL`, `CLOUD_BASE_URL` | No | `https://cloudzillion.com` | Base URL of the Cloudzillion backend API. |
-| `PRINTER_IP` | `CLOUDZILLION_PRINTER_IP` | No | *(none)* | **Optional fallback** printer IPv4 address used only when a print job and live station config omit a target IP. Leave unset to manage all printers from the dashboard. |
-| `PRINTER_PORT` | `CLOUDZILLION_PRINTER_PORT` | No | `9100` | **Optional fallback** TCP port used with `PRINTER_IP`. |
-| `CZ_RECONNECT_INTERVAL_MS` | `CLOUDZILLION_RECONNECT_INTERVAL_MS` | No | `5000` | Base SSE reconnect delay in milliseconds (exponential backoff up to `60000`ms with jitter). |
-| `LOG_LEVEL` | `CLOUDZILLION_LOG_LEVEL` | No | `info` | Log verbosity: `debug`, `info`, `warn`, or `error`. |
-| `MAX_CONCURRENT_MEDIA_JOBS` | — | No | `2` | Maximum concurrent camera/media jobs running in the isolated media queue. |
-| `PRINTER_TIMEOUT_MS` | — | No | `8000` | Outbound raw TCP socket timeout for network printers (milliseconds). |
-| `MEDIA_TIMEOUT_MS` | — | No | `60000` | Timeout for local HTTP fetches and `ffmpeg` clip capture (milliseconds). |
-| `ALLOW_LOOPBACK_TARGETS` | `ALLOW_LOOPBACK_PRINTERS` | No | `false` | Allows `127.0.0.1` / `localhost` targets for local mock testing. Keep `false` in production. |
-| `ALLOW_NON_LAN_TARGETS` | `ALLOW_NON_LAN_PRINTERS` | No | `false` | Allows non-RFC-1918 targets outside the local private network. Keep `false` unless routed across private subnets/VPNs. |
+| Variable                       | Fallback Aliases                         | Required | Default                    | Description                                                                                                                                                            |
+| ------------------------------ | ---------------------------------------- | -------- | -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CZ_STATION_ID`                | `CLOUDZILLION_STATION_ID`                | **Yes**  | —                          | UUID of the registered Cloudzillion station.                                                                                                                           |
+| `CZ_STATION_KEY`               | `CLOUDZILLION_STATION_KEY`               | **Yes**  | —                          | Station authentication secret.                                                                                                                                         |
+| `CZ_SERVER_URL`                | `CLOUDZILLION_SERVER_URL`                | No       | `https://cloudzillion.com` | Base URL of the Cloudzillion backend API.                                                                                                                              |
+| `CZ_PRINTER_IP`                | `CLOUDZILLION_PRINTER_IP`                | No       | _(none)_                   | **Optional fallback** printer IPv4 address used only when a print job and live station config omit a target IP. Leave unset to manage all printers from the dashboard. |
+| `CZ_PRINTER_PORT`              | `CLOUDZILLION_PRINTER_PORT`              | No       | `9100`                     | **Optional fallback** TCP port used with `CZ_PRINTER_IP`.                                                                                                              |
+| `CZ_RECONNECT_INTERVAL_MS`     | `CLOUDZILLION_RECONNECT_INTERVAL_MS`     | No       | `5000`                     | Base SSE reconnect delay in milliseconds (exponential backoff up to `60000`ms with jitter).                                                                            |
+| `CZ_LOG_LEVEL`                 | `CLOUDZILLION_LOG_LEVEL`                 | No       | `info`                     | Log verbosity: `debug`, `info`, `warn`, or `error`.                                                                                                                    |
+| `CZ_MAX_CONCURRENT_MEDIA_JOBS` | `CLOUDZILLION_MAX_CONCURRENT_MEDIA_JOBS` | No       | `2`                        | Maximum concurrent camera/media jobs running in the isolated media queue.                                                                                              |
+| `CZ_PRINTER_TIMEOUT_MS`        | `CLOUDZILLION_PRINTER_TIMEOUT_MS`        | No       | `8000`                     | Outbound raw TCP socket timeout for network printers (milliseconds).                                                                                                   |
+| `CZ_MEDIA_TIMEOUT_MS`          | `CLOUDZILLION_MEDIA_TIMEOUT_MS`          | No       | `60000`                    | Timeout for local HTTP fetches and `ffmpeg` clip capture (milliseconds).                                                                                               |
+| `CZ_ALLOW_LOOPBACK_TARGETS`    | `CLOUDZILLION_ALLOW_LOOPBACK_TARGETS`    | No       | `false`                    | Allows `127.0.0.1` / `localhost` targets for local mock testing. Keep `false` in production.                                                                           |
+| `CZ_ALLOW_NON_LAN_TARGETS`     | `CLOUDZILLION_ALLOW_NON_LAN_TARGETS`     | No       | `false`                    | Allows non-RFC-1918 targets outside the local private network. Keep `false` unless routed across private subnets/VPNs.                                                 |
 
 ---
 
@@ -170,6 +170,7 @@ curl -sSL https://raw.githubusercontent.com/cloudzillion/relay/main/scripts/inst
 ## Local Development & Verification
 
 ### Prerequisites
+
 - Node.js 20+
 - npm
 
@@ -195,12 +196,15 @@ npm run build
 ## Troubleshooting
 
 ### macOS: Docker Desktop "Local Network" Permission
+
 On macOS Sequoia (15+) and newer, Docker Desktop must be granted **Local Network** access or outbound connections to `192.168.x.x` / `10.x.x.x` printers and cameras will fail with `EHOSTUNREACH` or `ETIMEDOUT`:
+
 1. Open **System Settings → Privacy & Security → Local Network**.
 2. Enable the toggle for **Docker Desktop** (and **Terminal** / **iTerm** if running natively).
 3. Restart Docker Desktop and trigger a **Test Print** or **`LAN_PROBE`** from the dashboard.
 
 ### Windows 11: Windows Defender Firewall & LAN Access
+
 - Ensure your store Ethernet/Wi-Fi network profile is set to **Private** (not Public) in **Settings → Network & internet**.
 - Ensure **Docker Desktop** is allowed through Windows Defender Firewall for Private networks.
 - Verify the printer is reachable from PowerShell:
@@ -209,14 +213,16 @@ On macOS Sequoia (15+) and newer, Docker Desktop must be granted **Local Network
   ```
 
 ### Star TSP100IV vs. Epson TM-U220B (Port `9100` & Emulation)
+
 - Both printers listen on raw TCP port **`9100`** by default.
 - **Epson TM-U220B (Impact Dot-Matrix):** Uses **`escpos`** protocol (`ESC @` initialize, `ESC d` feed, `GS V 66 0` partial cut).
 - **Star TSP100IV (Thermal Receipt):** Set protocol to **`starprnt`** (or **`star_line`**) when the printer is in native StarPRNT / Star Line Mode (uses `ESC d 2` feed-and-cut). If the TSP100IV has been switched to ESC/POS emulation mode in its web/utility configuration, select **`escpos`** in the dashboard.
 - If a Star printer prints text cleanly but does not cut paper (or prints stray characters), check whether its protocol profile in the dashboard matches the printer's active emulation mode.
 
 ### Using `LAN_PROBE` & Logs
+
 - Run a `LAN_PROBE` diagnostic from the dashboard to verify whether the container can reach each printer's `IP:9100` or camera HTTP/RTSP endpoint and inspect exact error codes (`ECONNREFUSED`, `ETIMEDOUT`, `EHOSTUNREACH`).
-- Enable verbose logging temporarily with `-e LOG_LEVEL=debug` to inspect live SSE config syncs, resolved target routes, byte counts, and ACK delivery.
+- Enable verbose logging temporarily with `-e CZ_LOG_LEVEL=debug` to inspect live SSE config syncs, resolved target routes, byte counts, and ACK delivery.
 
 ---
 

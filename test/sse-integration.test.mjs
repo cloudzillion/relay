@@ -119,9 +119,9 @@ test('B01: pure comment-only (: ping) SSE traffic keeps idle connection alive wi
     }
 });
 
-test('N05-R1: production Multiverse wire contract — silent watchdog reconnect, TAG_JOB (TAG_ZPL), B02-R1 authoritative IP override & removal, attemptKey replay/retry, standalone TEST_PRINT, top-level camera snapshot, HTTP LAN_PROBE', async (t) => {
+test('N05-R1: production wire contract — silent watchdog reconnect, TAG_JOB (TAG_ZPL), B02-R1 authoritative IP override & removal, attemptKey replay/retry, standalone TEST_PRINT, top-level camera snapshot, HTTP LAN_PROBE', async (t) => {
     const STATION_ID = crypto.randomUUID();
-    const STATION_KEY = 'cz_live_multiverse_integration_secret';
+    const STATION_KEY = 'cloudzillion_live_integration_secret';
     const RECEIPT_PRINTER_ID = crypto.randomUUID();
     const TAG_PRINTER_ID = crypto.randomUUID();
     const RECEIPT_HW_ID = crypto.randomUUID();

@@ -103,7 +103,7 @@ User=${USER}
 Environment=CZ_SERVER_URL=${SERVER_URL}
 Environment=CZ_STATION_ID=${STATION_ID}
 Environment=CZ_STATION_KEY=${STATION_KEY}
-Environment=LOG_LEVEL=${LOG_LEVEL}
+Environment=CZ_LOG_LEVEL=${LOG_LEVEL}
 $(printf "%b" "${OPTIONAL_PRINTER_ENV}")ExecStart=${BINARY_PATH}
 Restart=always
 RestartSec=5
