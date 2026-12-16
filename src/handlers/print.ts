@@ -155,7 +155,7 @@ export async function handlePrintJob(
         const errorCode = requestedSelector ? 'PRINTER_NOT_FOUND' : 'NO_PRINTER_TARGET';
         const error = requestedSelector
             ? `Target printer "${requestedSelector}" is not present in the active station registry.`
-            : 'No target printer IP could be resolved from job payload, live station config, or PRINTER_IP fallback.';
+            : 'No target printer IP could be resolved from job payload, live station config, or CZ_PRINTER_IP fallback.';
         logger.error(`✗ ${eventType} [${label}] failed (${errorCode}): ${error}`);
         return {
             pieceId,

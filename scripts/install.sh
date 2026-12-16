@@ -85,10 +85,10 @@ if [ "$PLATFORM" = "linux" ]; then
     echo "==> Configuring Linux systemd service (/etc/systemd/system/cloudzillion-relay.service)..."
     OPTIONAL_PRINTER_ENV=""
     if [ -n "$PRINTER_IP" ]; then
-        OPTIONAL_PRINTER_ENV="${OPTIONAL_PRINTER_ENV}Environment=PRINTER_IP=${PRINTER_IP}\n"
+        OPTIONAL_PRINTER_ENV="${OPTIONAL_PRINTER_ENV}Environment=CZ_PRINTER_IP=${PRINTER_IP}\n"
     fi
     if [ -n "$PRINTER_PORT" ]; then
-        OPTIONAL_PRINTER_ENV="${OPTIONAL_PRINTER_ENV}Environment=PRINTER_PORT=${PRINTER_PORT}\n"
+        OPTIONAL_PRINTER_ENV="${OPTIONAL_PRINTER_ENV}Environment=CZ_PRINTER_PORT=${PRINTER_PORT}\n"
     fi
 
     sudo bash -c "cat > /etc/systemd/system/cloudzillion-relay.service" <<EOF
@@ -140,10 +140,10 @@ elif [ "$PLATFORM" = "darwin" ]; then
 
     OPTIONAL_PLIST_PRINTER=""
     if [ -n "$PRINTER_IP" ]; then
-        OPTIONAL_PLIST_PRINTER="${OPTIONAL_PLIST_PRINTER}        <key>PRINTER_IP</key>\n        <string>${PRINTER_IP}</string>\n"
+        OPTIONAL_PLIST_PRINTER="${OPTIONAL_PLIST_PRINTER}        <key>CZ_PRINTER_IP</key>\n        <string>${PRINTER_IP}</string>\n"
     fi
     if [ -n "$PRINTER_PORT" ]; then
-        OPTIONAL_PLIST_PRINTER="${OPTIONAL_PLIST_PRINTER}        <key>PRINTER_PORT</key>\n        <string>${PRINTER_PORT}</string>\n"
+        OPTIONAL_PLIST_PRINTER="${OPTIONAL_PLIST_PRINTER}        <key>CZ_PRINTER_PORT</key>\n        <string>${PRINTER_PORT}</string>\n"
     fi
 
     cat > "${PLIST_PATH}" <<EOF
@@ -165,7 +165,7 @@ elif [ "$PLATFORM" = "darwin" ]; then
         <string>${STATION_ID}</string>
         <key>CZ_STATION_KEY</key>
         <string>${STATION_KEY}</string>
-        <key>LOG_LEVEL</key>
+        <key>CZ_LOG_LEVEL</key>
         <string>${LOG_LEVEL}</string>
 $(printf "%b" "${OPTIONAL_PLIST_PRINTER}")    </dict>
     <key>RunAtLoad</key>

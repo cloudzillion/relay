@@ -42,13 +42,49 @@ export type RelayConfig = {
     capabilities: readonly RelayCapability[];
 };
 
+export type LoadConfigOptions = {
+    env?: NodeJS.ProcessEnv;
+    detectFfmpegFn?: () => boolean;
+};
+
 const DEFAULT_SERVER_URL = 'https://cloudzillion.com';
 const FALLBACK_VERSION = '1.2.1';
 
-function readPackageVersion(): string {
-    // Allow build-time injection or runtime discovery of package.json
-    if (process.env.CLOUDZILLION_RELAY_VERSION) {
-        return process.env.CLOUDZILLION_RELAY_VERSION;
+/**
+ * Reads a canonical `CZ_*` environment variable with an optional single `CLOUDZILLION_*` alias.
+ * `CZ_*` always takes precedence over `CLOUDZILLION_*`; empty or whitespace-only values are treated as unset.
+ */
+export function readEnv(
+    primaryKey: string,
+    aliasKey?: string,
+    env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+    const primary = env[primaryKey]?.trim();
+    if (primary && primary.length > 0) {
+        return primary;
+    }
+    if (aliasKey) {
+        const alias = env[aliasKey]?.trim();
+        if (alias && alias.length > 0) {
+            return alias;
+        }
+    }
+    return undefined;
+}
+
+function readPackageVersion(env: NodeJS.ProcessEnv = process.env): string {
+    // Runtime override via CZ_RELAY_VERSION (or CLOUDZILLION_RELAY_VERSION alias)
+    const runtimeOverride = readEnv('CZ_RELAY_VERSION', 'CLOUDZILLION_RELAY_VERSION', env);
+    if (runtimeOverride) {
+        return runtimeOverride;
+    }
+
+    // Build-time SEA injection (--define:process.env.CZ_RELAY_VERSION="...")
+    if (env === process.env) {
+        const buildInjected = process.env.CZ_RELAY_VERSION?.trim();
+        if (buildInjected && buildInjected.length > 0) {
+            return buildInjected;
+        }
     }
 
     const candidates = [
@@ -88,12 +124,18 @@ export function detectFfmpeg(): boolean {
 }
 
 function parseBooleanEnv(value?: string, defaultValue = false): boolean {
-    if (value === undefined || value === '') return defaultValue;
+    if (value === undefined) return defaultValue;
     const normalized = value.trim().toLowerCase();
+    if (normalized === '') return defaultValue;
     return normalized === 'true' || normalized === '1' || normalized === 'yes';
 }
 
-function parsePositiveIntEnv(value: string | undefined, defaultValue: number, min = 1, max = Number.MAX_SAFE_INTEGER): number {
+function parsePositiveIntEnv(
+    value: string | undefined,
+    defaultValue: number,
+    min = 1,
+    max = Number.MAX_SAFE_INTEGER,
+): number {
     if (!value || !value.trim()) return defaultValue;
     const parsed = Number(value.trim());
     if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < min || parsed > max) {
@@ -111,39 +153,22 @@ function parseOptionalPort(raw?: string): number | undefined {
     return parsed;
 }
 
-export function loadConfig(): RelayConfig {
-    const version = readPackageVersion();
+export function loadConfig(options?: LoadConfigOptions): RelayConfig {
+    const env = options?.env ?? process.env;
+    const version = readPackageVersion(env);
 
-    const rawServerUrl =
-        process.env.CLOUDZILLION_SERVER_URL ||
-        process.env.CZ_SERVER_URL ||
-        DEFAULT_SERVER_URL;
-
-    const stationId = (
-        process.env.CLOUDZILLION_STATION_ID ||
-        process.env.CZ_STATION_ID ||
-        ''
-    ).trim();
-
-    const stationKey = (
-        process.env.CLOUDZILLION_STATION_KEY ||
-        process.env.CZ_STATION_KEY ||
-        ''
-    ).trim();
+    const rawServerUrl = readEnv('CZ_SERVER_URL', 'CLOUDZILLION_SERVER_URL', env) ?? DEFAULT_SERVER_URL;
+    const stationId = readEnv('CZ_STATION_ID', 'CLOUDZILLION_STATION_ID', env) ?? '';
+    const stationKey = readEnv('CZ_STATION_KEY', 'CLOUDZILLION_STATION_KEY', env) ?? '';
 
     // Optional fallback printer target (dynamic dashboard routing takes precedence)
-    const rawPrinterIp = (
-        process.env.CZ_PRINTER_IP || process.env.CLOUDZILLION_PRINTER_IP ||
-        ''
-    ).trim();
-    const fallbackPrinterIp = rawPrinterIp.length > 0 ? rawPrinterIp : undefined;
-
+    const fallbackPrinterIp = readEnv('CZ_PRINTER_IP', 'CLOUDZILLION_PRINTER_IP', env);
     const fallbackPrinterPort = parseOptionalPort(
-        process.env.CZ_PRINTER_PORT || process.env.CLOUDZILLION_PRINTER_PORT,
+        readEnv('CZ_PRINTER_PORT', 'CLOUDZILLION_PRINTER_PORT', env),
     );
 
     const reconnectIntervalMs = parsePositiveIntEnv(
-        process.env.CZ_RECONNECT_INTERVAL_MS || process.env.CLOUDZILLION_RECONNECT_INTERVAL_MS,
+        readEnv('CZ_RECONNECT_INTERVAL_MS', 'CLOUDZILLION_RECONNECT_INTERVAL_MS', env),
         5000,
         500,
         300000,
@@ -153,39 +178,49 @@ export function loadConfig(): RelayConfig {
 
     // 70s silent watchdog stays safely under server RELAY_HEARTBEAT_STALE_MS (95s)
     const heartbeatWatchdogMs = parsePositiveIntEnv(
-        process.env.CZ_HEARTBEAT_WATCHDOG_MS || process.env.CLOUDZILLION_HEARTBEAT_WATCHDOG_MS,
+        readEnv('CZ_HEARTBEAT_WATCHDOG_MS', 'CLOUDZILLION_HEARTBEAT_WATCHDOG_MS', env),
         70000,
         5000,
         90000,
     );
 
     const heartbeatIntervalMs = parsePositiveIntEnv(
-        process.env.CZ_HEARTBEAT_INTERVAL_MS || process.env.CLOUDZILLION_HEARTBEAT_INTERVAL_MS,
+        readEnv('CZ_HEARTBEAT_INTERVAL_MS', 'CLOUDZILLION_HEARTBEAT_INTERVAL_MS', env),
         30000,
         5000,
         85000,
     );
 
-    const rawHeartbeatUrl = (
-        process.env.CZ_HEARTBEAT_URL ||
-        process.env.CLOUDZILLION_HEARTBEAT_URL ||
-        ''
-    ).trim();
-    const heartbeatUrl = rawHeartbeatUrl.length > 0 ? rawHeartbeatUrl : undefined;
+    const heartbeatUrl = readEnv('CZ_HEARTBEAT_URL', 'CLOUDZILLION_HEARTBEAT_URL', env);
 
-    const logLevel = parseLogLevel(process.env.CLOUDZILLION_LOG_LEVEL || process.env.CZ_LOG_LEVEL);
+    const logLevel = parseLogLevel(readEnv('CZ_LOG_LEVEL', 'CLOUDZILLION_LOG_LEVEL', env));
     setLogLevel(logLevel);
 
-    const printerTimeoutMs = parsePositiveIntEnv(process.env.CZ_PRINTER_TIMEOUT_MS || process.env.CLOUDZILLION_PRINTER_TIMEOUT_MS, 8000, 500, 120000);
-    const mediaTimeoutMs = parsePositiveIntEnv(process.env.CZ_MEDIA_TIMEOUT_MS || process.env.CLOUDZILLION_MEDIA_TIMEOUT_MS, 60000, 1000, 600000);
-    const maxConcurrentMediaJobs = parsePositiveIntEnv(process.env.CZ_MAX_CONCURRENT_MEDIA_JOBS || process.env.CLOUDZILLION_MAX_CONCURRENT_MEDIA_JOBS, 2, 1, 16);
+    const printerTimeoutMs = parsePositiveIntEnv(
+        readEnv('CZ_PRINTER_TIMEOUT_MS', 'CLOUDZILLION_PRINTER_TIMEOUT_MS', env),
+        8000,
+        500,
+        120000,
+    );
+    const mediaTimeoutMs = parsePositiveIntEnv(
+        readEnv('CZ_MEDIA_TIMEOUT_MS', 'CLOUDZILLION_MEDIA_TIMEOUT_MS', env),
+        60000,
+        1000,
+        600000,
+    );
+    const maxConcurrentMediaJobs = parsePositiveIntEnv(
+        readEnv('CZ_MAX_CONCURRENT_MEDIA_JOBS', 'CLOUDZILLION_MAX_CONCURRENT_MEDIA_JOBS', env),
+        2,
+        1,
+        16,
+    );
 
     const allowLoopbackTargets = parseBooleanEnv(
-        process.env.CZ_ALLOW_LOOPBACK_TARGETS || process.env.CLOUDZILLION_ALLOW_LOOPBACK_TARGETS,
+        readEnv('CZ_ALLOW_LOOPBACK_TARGETS', 'CLOUDZILLION_ALLOW_LOOPBACK_TARGETS', env),
         false,
     );
     const allowNonLanTargets = parseBooleanEnv(
-        process.env.CZ_ALLOW_NON_LAN_TARGETS || process.env.CLOUDZILLION_ALLOW_NON_LAN_TARGETS,
+        readEnv('CZ_ALLOW_NON_LAN_TARGETS', 'CLOUDZILLION_ALLOW_NON_LAN_TARGETS', env),
         false,
     );
 
@@ -196,12 +231,12 @@ export function loadConfig(): RelayConfig {
         process.exit(1);
     }
 
-    const hasFfmpeg = detectFfmpeg();
+    const hasFfmpeg = (options?.detectFfmpegFn ?? detectFfmpeg)();
     const capabilities = buildCapabilities(hasFfmpeg);
 
     return {
         version,
-        serverUrl: rawServerUrl.trim().replace(/\/+$/, ''),
+        serverUrl: rawServerUrl.replace(/\/+$/, ''),
         stationId,
         stationKey,
         fallbackPrinterIp,

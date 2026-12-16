@@ -16,7 +16,7 @@ npx esbuild src/index.ts \
   --target=node20 \
   --outfile=dist/bundle.cjs \
   --format=cjs \
-  --define:process.env.CLOUDZILLION_RELAY_VERSION="\"${APP_VERSION}\""
+  --define:process.env.CZ_RELAY_VERSION="\"${APP_VERSION}\""
 
 # 2. Prepare Node SEA blob
 cat <<EOF > dist/sea-config.json

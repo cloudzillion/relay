@@ -115,7 +115,7 @@ export function validateLanHost(host: string, policy: NetworkPolicy): Validation
         }
         return {
             valid: false,
-            error: `Target host "${stripped}" is a loopback address and is blocked by LAN policy (set ALLOW_LOOPBACK_TARGETS=true for local testing).`,
+            error: `Target host "${stripped}" is a loopback address and is blocked by LAN policy (set CZ_ALLOW_LOOPBACK_TARGETS=true for local testing).`,
             errorCode: 'TARGET_BLOCKED_POLICY',
         };
     }
