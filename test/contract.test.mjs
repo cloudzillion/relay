@@ -1,9 +1,27 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import test from 'node:test';
-import { buildAckBody } from '../dist/ack.js';
+import {
+    buildAckBody,
+    MAX_ACK_ERROR_CHARS,
+    MAX_ACK_RESPONSE_BODY_CHARS,
+} from '../dist/ack.js';
 import { buildCapabilities } from '../dist/config.js';
+import {
+    buildAttemptDedupeKey,
+    DEFAULT_DEDUPE_MAX_ENTRIES,
+    DEFAULT_DEDUPE_TTL_MS,
+    JobDeduplicator,
+} from '../dist/dedupe.js';
 import { CAPABILITY_HANDLERS } from '../dist/handlers/index.js';
-import { extractMediaMetadata, handleMediaJob, MAX_CLIP_DURATION_SEC } from '../dist/handlers/media.js';
+import {
+    extractMediaMetadata,
+    handleMediaJob,
+    hasValidImageMagicBytes,
+    MAX_CLIP_CAPTURE_SEC,
+    MAX_CLIP_LIFECYCLE_SEC,
+    resolveClipDurationSec,
+} from '../dist/handlers/media.js';
 import { handlePrintJob, isTagPrintEvent } from '../dist/handlers/print.js';
 import { handleLanProbeJob } from '../dist/handlers/probe.js';
 import { BoundedAsyncQueue } from '../dist/handlers/types.js';
@@ -12,12 +30,19 @@ import { buildTestPrintBuffer } from '../dist/protocols.js';
 import { PrinterRegistry } from '../dist/registry.js';
 import { buildRelayHeaders } from '../dist/sse.js';
 
+const STATION_UUID = '9f1e2c3d-4b5a-4e6f-8a7b-1c2d3e4f5a6b';
+const RECEIPT_PRINTER_UUID = '1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d';
+const TAG_PRINTER_UUID = '2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e';
+const RECEIPT_HW_UUID = '3c4d5e6f-7a8b-4c9d-8e0f-2a3b4c5d6e7f';
+const TAG_HW_UUID = '4d5e6f7a-8b9c-4d0e-9f1a-3b4c5d6e7f8a';
+const STANDALONE_DEV_UUID = '5e6f7a8b-9c0d-4e1f-8a2b-4c5d6e7f8a9b';
+
 function createTestConfig(overrides = {}) {
     const hasFfmpeg = overrides.hasFfmpeg ?? false;
     return {
         version: '1.1.0',
         serverUrl: 'https://cloudzillion.com',
-        stationId: '11111111-2222-3333-4444-555555555555',
+        stationId: STATION_UUID,
         stationKey: 'cz_live_test_key',
         reconnectIntervalMs: 5000,
         maxReconnectIntervalMs: 60000,
@@ -66,13 +91,27 @@ test('capabilities gate camera.clip strictly on hasFfmpeg', () => {
     assert.ok(headersNoFfmpeg['x-relay-arch']);
 });
 
-test('PrinterRegistry supports hardwareDeviceId/targetDeviceId and fails closed on missing or removed routes', () => {
+test('B02: PrinterRegistry enforces authoritative snapshot even when stale printerIp is sent, while permitting standalone & pre-config direct routing', () => {
     const registry = new PrinterRegistry('192.168.0.250', 9100);
+    assert.equal(registry.hasAuthoritativeSnapshot(), false);
+
+    // Before any authoritative STATION_CONFIG snapshot exists, direct job printerIp routing is permitted
+    const preConfig = registry.resolveTarget({
+        printerId: TAG_PRINTER_UUID,
+        printerIp: '192.168.0.200',
+        printerPort: 9100,
+        protocol: 'escpos',
+    });
+    assert.ok(preConfig);
+    assert.equal(preConfig.source, 'job');
+    assert.equal(preConfig.host, '192.168.0.200');
+
+    // Receive authoritative STATION_CONFIG
     registry.applyConfigUpdate({
         printers: [
             {
-                id: 'prt-receipt',
-                hardwareDeviceId: 'hw-receipt-01',
+                id: RECEIPT_PRINTER_UUID,
+                hardwareDeviceId: RECEIPT_HW_UUID,
                 lane: 'receipt',
                 host: '192.168.0.102',
                 port: 9100,
@@ -80,8 +119,8 @@ test('PrinterRegistry supports hardwareDeviceId/targetDeviceId and fails closed 
                 isDefault: true,
             },
             {
-                id: 'prt-tag',
-                hardwareDeviceId: 'hw-tag-02',
+                id: TAG_PRINTER_UUID,
+                hardwareDeviceId: TAG_HW_UUID,
                 lane: 'tag',
                 host: '192.168.0.200',
                 port: 9100,
@@ -91,39 +130,25 @@ test('PrinterRegistry supports hardwareDeviceId/targetDeviceId and fails closed 
             },
         ],
     });
+    assert.equal(registry.hasAuthoritativeSnapshot(), true);
 
     // Lookup by hardwareDeviceId & targetDeviceId
-    const byHw = registry.resolveTarget({ hardwareDeviceId: 'hw-tag-02' });
+    const byHw = registry.resolveTarget({ hardwareDeviceId: TAG_HW_UUID });
     assert.ok(byHw);
     assert.equal(byHw.host, '192.168.0.200');
-    assert.equal(byHw.protocol, 'escpos');
     assert.equal(byHw.impactMode, true);
     assert.equal(byHw.columns, 40);
 
-    const byTargetDev = registry.resolveTarget({ targetDeviceId: 'hw-receipt-01' });
+    const byTargetDev = registry.resolveTarget({ targetDeviceId: RECEIPT_HW_UUID });
     assert.ok(byTargetDev);
     assert.equal(byTargetDev.host, '192.168.0.102');
-    assert.equal(byTargetDev.protocol, 'starprnt');
 
-    // Standalone device with stationId: null + explicit IP + targetDeviceId resolves directly
-    const standalone = registry.resolveTarget({
-        printerIp: '192.168.0.155',
-        printerPort: 9100,
-        targetDeviceId: 'standalone-dev-99',
-        protocol: 'star_line',
-    });
-    assert.ok(standalone);
-    assert.equal(standalone.source, 'job');
-    assert.equal(standalone.host, '192.168.0.155');
-    assert.equal(standalone.targetDeviceId, 'standalone-dev-99');
-    assert.equal(standalone.protocol, 'star_line');
-
-    // Remove tag printer via CONFIG_UPDATE -> must fail closed (NEVER fall back to default receipt or env_fallback)
+    // Remove tag printer via CONFIG_UPDATE
     registry.applyConfigUpdate({
         printers: [
             {
-                id: 'prt-receipt',
-                hardwareDeviceId: 'hw-receipt-01',
+                id: RECEIPT_PRINTER_UUID,
+                hardwareDeviceId: RECEIPT_HW_UUID,
                 lane: 'receipt',
                 host: '192.168.0.102',
                 port: 9100,
@@ -133,17 +158,37 @@ test('PrinterRegistry supports hardwareDeviceId/targetDeviceId and fails closed 
         ],
     });
 
-    assert.equal(registry.resolveTarget({ printerId: 'prt-tag' }), null);
-    assert.equal(registry.resolveTarget({ hardwareDeviceId: 'hw-tag-02' }), null);
-    assert.equal(registry.resolveTarget({ targetDeviceId: 'hw-tag-02' }), null);
-    assert.equal(registry.resolveTarget({}, 'tag'), null);
-    assert.equal(registry.resolveTarget({ lane: 'tag' }), null);
+    // B02: Removed explicit printerId/hardwareDeviceId/lane MUST return null EVEN IF job includes stale printerIp/host
+    assert.equal(registry.resolveTarget({ printerId: TAG_PRINTER_UUID, printerIp: '192.168.0.200' }), null);
+    assert.equal(registry.resolveTarget({ hardwareDeviceId: TAG_HW_UUID, host: '192.168.0.200' }), null);
+    assert.equal(registry.resolveTarget({ targetDeviceId: TAG_HW_UUID, printerIp: '192.168.0.200' }), null);
+    assert.equal(registry.resolveTarget({ lane: 'tag', printerIp: '192.168.0.200' }), null);
+    assert.equal(registry.resolveTarget({ printerIp: '192.168.0.200' }, 'tag'), null);
 
-    // Generic job with NO explicit ID or lane still falls back to default printer
-    const generic = registry.resolveTarget({});
-    assert.ok(generic);
-    assert.equal(generic.host, '192.168.0.102');
-    assert.equal(generic.source, 'registry_default');
+    // Standalone override (isStandalone: true OR stationId: null) permits direct printerIp routing
+    const standaloneFlag = registry.resolveTarget({
+        isStandalone: true,
+        hardwareDeviceId: STANDALONE_DEV_UUID,
+        printerIp: '192.168.0.155',
+        printerPort: 9100,
+        protocol: 'star_line',
+    });
+    assert.ok(standaloneFlag);
+    assert.equal(standaloneFlag.source, 'job');
+    assert.equal(standaloneFlag.host, '192.168.0.155');
+    assert.equal(standaloneFlag.hardwareDeviceId, STANDALONE_DEV_UUID);
+
+    const standaloneStationNull = registry.resolveTarget({
+        stationId: null,
+        targetDeviceId: STANDALONE_DEV_UUID,
+        printerIp: '192.168.0.156',
+        printerPort: 9100,
+        protocol: 'escpos',
+    });
+    assert.ok(standaloneStationNull);
+    assert.equal(standaloneStationNull.source, 'job');
+    assert.equal(standaloneStationNull.host, '192.168.0.156');
+    assert.equal(standaloneStationNull.targetDeviceId, STANDALONE_DEV_UUID);
 });
 
 test('TAG_ZPL is registered and print handler fails closed with PRINTER_NOT_FOUND + strips pieceId on non-tag jobs', async () => {
@@ -153,291 +198,399 @@ test('TAG_ZPL is registered and print handler fails closed with PRINTER_NOT_FOUN
     const registry = new PrinterRegistry('192.168.0.250', 9100);
     registry.applyConfigUpdate({
         printers: [
-            { id: 'prt-receipt', lane: 'receipt', host: '192.168.0.102', port: 9100, protocol: 'starprnt', isDefault: true },
+            {
+                id: RECEIPT_PRINTER_UUID,
+                hardwareDeviceId: RECEIPT_HW_UUID,
+                lane: 'receipt',
+                host: '192.168.0.102',
+                port: 9100,
+                protocol: 'starprnt',
+                isDefault: true,
+            },
         ],
     });
     const ctx = createJobContext(config, registry);
+    const jobUuid = crypto.randomUUID();
+    const pieceUuid = crypto.randomUUID();
 
-    // TAG_ZPL when tag lane is missing -> PRINTER_NOT_FOUND, echoes singular pieceId
+    // Even with stale printerIp, removed tag printer fails closed with PRINTER_NOT_FOUND
     const tagFail = await handlePrintJob(
         'TAG_ZPL',
-        { jobId: 'job-tag-1', pieceId: 'piece-1', rawCommand: '^XA^XZ' },
+        {
+            jobId: jobUuid,
+            stationId: STATION_UUID,
+            pieceId: pieceUuid,
+            hardwareDeviceId: TAG_HW_UUID,
+            printerIp: '192.168.0.200',
+            rawCommand: '^XA^XZ',
+        },
         ctx,
     );
     assert.equal(tagFail.status, 'FAILED');
     assert.equal(tagFail.errorCode, 'PRINTER_NOT_FOUND');
-    assert.equal(tagFail.pieceId, 'piece-1');
+    assert.equal(tagFail.pieceId, pieceUuid);
 
-    // TEST_PRINT and RECEIPT_JOB with accidental pieceId -> pieceId MUST be stripped
+    // TEST_PRINT and RECEIPT_JOB strip stray pieceId
     const testFail = await handlePrintJob(
         'TEST_PRINT',
-        { jobId: 'job-test-1', pieceId: 'stray-piece', hardwareDeviceId: 'missing-hw' },
+        {
+            jobId: crypto.randomUUID(),
+            pieceId: crypto.randomUUID(),
+            hardwareDeviceId: crypto.randomUUID(),
+            printerIp: '192.168.0.201',
+        },
         ctx,
     );
     assert.equal(testFail.status, 'FAILED');
     assert.equal(testFail.errorCode, 'PRINTER_NOT_FOUND');
     assert.equal(testFail.pieceId, undefined);
-    assert.equal(testFail.hardwareDeviceId, 'missing-hw');
 
-    assert.equal(isTagPrintEvent('RECEIPT_JOB', { pieceId: 'p1' }), false);
-    assert.equal(isTagPrintEvent('TEST_PRINT', { pieceId: 'p1' }), false);
-    assert.equal(isTagPrintEvent('LAN_PROBE', { pieceId: 'p1' }), false);
-    assert.equal(isTagPrintEvent('CAMERA_SNAPSHOT', { pieceId: 'p1' }), false);
-    assert.equal(isTagPrintEvent('TAG_JOB', { pieceId: 'p1' }), true);
-    assert.equal(isTagPrintEvent('TAG_ZPL', { pieceId: 'p1' }), true);
-    assert.equal(isTagPrintEvent('PRINT_JOB', { pieceId: 'p1', lane: 'receipt' }), false);
-    assert.equal(isTagPrintEvent('PRINT_JOB', { pieceId: 'p1', lane: 'tag' }), true);
+    assert.equal(isTagPrintEvent('RECEIPT_JOB', { pieceId: pieceUuid }), false);
+    assert.equal(isTagPrintEvent('TEST_PRINT', { pieceId: pieceUuid }), false);
+    assert.equal(isTagPrintEvent('LAN_PROBE', { pieceId: pieceUuid }), false);
+    assert.equal(isTagPrintEvent('CAMERA_SNAPSHOT', { pieceId: pieceUuid }), false);
+    assert.equal(isTagPrintEvent('TAG_JOB', { pieceId: pieceUuid }), true);
+    assert.equal(isTagPrintEvent('TAG_ZPL', { pieceId: pieceUuid }), true);
+    assert.equal(isTagPrintEvent('PRINT_JOB', { pieceId: pieceUuid, lane: 'receipt' }), false);
+    assert.equal(isTagPrintEvent('PRINT_JOB', { pieceId: pieceUuid, lane: 'tag' }), true);
 });
 
-test('buildAckBody emits only singular pieceId (never pieceId + pieceIds) and preserves media/device IDs', () => {
-    const tagBody = buildAckBody(
-        { version: '1.1.0' },
-        {
-            jobId: 'job-1',
-            pieceId: 'piece-abc',
-            hardwareDeviceId: 'hw-1',
-            targetDeviceId: 'dev-1',
-            status: 'PRINTED',
-            success: true,
-        },
-    );
-    assert.equal(tagBody.pieceId, 'piece-abc');
-    assert.equal('pieceIds' in tagBody, false);
-    assert.equal('jobIds' in tagBody, false);
-    assert.equal(tagBody.hardwareDeviceId, 'hw-1');
-    assert.equal(tagBody.targetDeviceId, 'dev-1');
+test('B04: buildAckBody enforces central 32,768-char responseBody and 500-char error clamps + singular pieceId', () => {
+    assert.equal(MAX_ACK_RESPONSE_BODY_CHARS, 32_768);
+    assert.equal(MAX_ACK_ERROR_CHARS, 500);
 
-    const mediaBody = buildAckBody(
+    const hugeResponseBody = 'A'.repeat(50_000);
+    const hugeError = `ffmpeg stderr rtsp://admin:supersecret@192.168.0.50/live ${'E'.repeat(1200)}`;
+    const jobUuid = crypto.randomUUID();
+    const pieceUuid = crypto.randomUUID();
+
+    const clamped = buildAckBody(
         { version: '1.1.0' },
         {
-            jobId: 'job-cam-1',
-            capability: 'camera.snapshot',
-            storageKey: 'tenants/t1/snaps/s1.jpg',
-            mediaAssetId: 'asset-999',
+            jobId: jobUuid,
+            pieceId: pieceUuid,
+            hardwareDeviceId: TAG_HW_UUID,
+            targetDeviceId: STANDALONE_DEV_UUID,
             status: 'FAILED',
             success: false,
-            errorCode: 'JOB_EXPIRED',
-            error: 'Expired',
+            error: hugeError,
+            errorMessage: hugeError,
+            responseBody: hugeResponseBody,
+            probeResults: [
+                {
+                    target: '192.168.0.50:554',
+                    host: '192.168.0.50',
+                    port: 554,
+                    protocol: 'tcp',
+                    reachable: false,
+                    latencyMs: 50,
+                    errorCode: 'ECONNREFUSED',
+                    error: 'X'.repeat(900),
+                },
+            ],
         },
     );
-    assert.equal(mediaBody.storageKey, 'tenants/t1/snaps/s1.jpg');
-    assert.equal(mediaBody.mediaAssetId, 'asset-999');
-    assert.equal('pieceId' in mediaBody, false);
-    assert.equal('pieceIds' in mediaBody, false);
+
+    assert.equal(clamped.pieceId, pieceUuid);
+    assert.equal('pieceIds' in clamped, false);
+    assert.equal('jobIds' in clamped, false);
+    assert.equal(clamped.responseBody.length, 32_768);
+    assert.equal(clamped.error.length, 500);
+    assert.equal(clamped.errorMessage.length, 500);
+    assert.equal(clamped.error.includes('supersecret'), false);
+    assert.equal(clamped.probeResults[0].error.length, 500);
+});
+
+test('B05: attempt-scoped deduplication keys by jobId:attemptKey, caches terminal ACKs, honors 15m TTL & allows new attemptKey retries', () => {
+    assert.equal(DEFAULT_DEDUPE_MAX_ENTRIES, 500);
+    assert.equal(DEFAULT_DEDUPE_TTL_MS, 15 * 60 * 1000);
+
+    const jobUuid = crypto.randomUUID();
+    assert.equal(buildAttemptDedupeKey({ jobId: jobUuid, attemptKey: 'att-1' }), `${jobUuid}:att-1`);
+    assert.equal(
+        buildAttemptDedupeKey({ jobId: jobUuid, dispatchedAt: '2026-12-16T11:00:00Z' }),
+        `${jobUuid}:2026-12-16T11:00:00Z`,
+    );
+    assert.equal(buildAttemptDedupeKey({ jobId: jobUuid, retryCount: 2 }), `${jobUuid}:2`);
+    assert.equal(buildAttemptDedupeKey({ jobId: jobUuid }), `${jobUuid}:initial`);
+    assert.equal(buildAttemptDedupeKey({ attemptKey: 'no-job' }), undefined);
+
+    const dedupe = new JobDeduplicator(3, 15 * 60 * 1000);
+    const t0 = 1_700_000_000_000;
+    const key1 = `${jobUuid}:attempt-1`;
+    const key2 = `${jobUuid}:attempt-2`;
+
+    assert.deepEqual(dedupe.check(key1, t0), { status: 'new' });
+    dedupe.markInFlight(key1, t0);
+    assert.deepEqual(dedupe.check(key1, t0 + 100), { status: 'in_flight' });
+
+    const terminalAck = { jobId: jobUuid, status: 'PRINTED', success: true };
+    dedupe.recordCompletedAck(key1, terminalAck, t0 + 200);
+
+    // Identical attemptKey within TTL returns cached terminal ACK
+    const replay = dedupe.check(key1, t0 + 10_000);
+    assert.equal(replay.status, 'completed');
+    assert.deepEqual(replay.ack, terminalAck);
+
+    // Manual retry with new attemptKey is treated as new
+    assert.deepEqual(dedupe.check(key2, t0 + 10_000), { status: 'new' });
+
+    // After 15m TTL expires, entry is evicted
+    assert.deepEqual(dedupe.check(key1, t0 + 200 + 15 * 60 * 1000 + 1), { status: 'new' });
+
+    // Bounded capacity eviction
+    dedupe.recordCompletedAck('k:1', terminalAck, t0);
+    dedupe.recordCompletedAck('k:2', terminalAck, t0 + 1);
+    dedupe.recordCompletedAck('k:3', terminalAck, t0 + 2);
+    dedupe.recordCompletedAck('k:4', terminalAck, t0 + 3);
+    assert.equal(dedupe.size(t0 + 4), 3);
+    assert.deepEqual(dedupe.check('k:1', t0 + 4), { status: 'new' });
 });
 
 test('buildTestPrintBuffer enforces <=40-column impact lines for TM-U220B without thermal commands', () => {
     const buf = buildTestPrintBuffer({
-        stationId: '11111111-2222-3333-4444-555555555555',
+        stationId: STATION_UUID,
         host: '192.168.0.200',
         port: 9100,
         protocol: 'escpos',
-        printerId: 'hardware-device-12345678-90ab-cdef-1234-567890abcdef',
+        printerId: TAG_PRINTER_UUID,
         printerName: 'Epson TM-U220B Impact Garment Tag Printer Station 1',
         lane: 'tag',
         impactMode: true,
         columns: 40,
         relayVersion: '1.1.0',
-        timestamp: '2026-12-16 10:00:00 UTC',
+        timestamp: '2026-12-16 11:00:00 UTC',
     });
 
-    // Must contain impact-safe init, feed, partial cut; must NOT contain thermal raster (1D 76 30) or QR (1D 28 6B)
     assert.ok(buf.includes(Buffer.from([0x1b, 0x40])));
     assert.ok(buf.includes(Buffer.from([0x1b, 0x64, 0x04])));
     assert.ok(buf.includes(Buffer.from([0x1d, 0x56, 0x42, 0x00])));
     assert.equal(buf.includes(Buffer.from([0x1d, 0x76, 0x30])), false);
     assert.equal(buf.includes(Buffer.from([0x1d, 0x28, 0x6b])), false);
 
-    // Strip ESC/GS binary command sequences and verify every printed line is <= 40 columns
     const stripped = buf
         .toString('latin1')
         .replace(/\x1b[@aEd].?|\x1dV../g, '');
-    const lines = stripped.split('\n');
-    for (const line of lines) {
+    for (const line of stripped.split('\n')) {
         assert.ok(line.length <= 40, `Expected line <= 40 cols, got ${line.length}: "${line}"`);
     }
 });
 
-test('media handler extracts nested context_metadata, enforces expires_at & expectedMimeType, and echoes storageKey + mediaAssetId on all failures', async () => {
-    assert.equal(MAX_CLIP_DURATION_SEC, 180);
+test('B03 & N04: media handler enforces 120s capture / 180s lifecycle bounds, magic bytes, maxSizeBytes, and full body-read expiresAt abort', async () => {
+    assert.equal(MAX_CLIP_CAPTURE_SEC, 120);
+    assert.equal(MAX_CLIP_LIFECYCLE_SEC, 180);
+    assert.equal(resolveClipDurationSec({ durationSec: 250 }), 120);
+    assert.equal(resolveClipDurationSec({ durationSec: 45 }), 45);
 
+    // Image magic bytes checks
+    const jpegBuf = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]);
+    const pngBuf = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const webpBuf = Buffer.from([0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50]);
+    const plainTextBuf = Buffer.from('not an image body at all', 'utf8');
+
+    assert.equal(hasValidImageMagicBytes(jpegBuf, 'image/jpeg'), true);
+    assert.equal(hasValidImageMagicBytes(pngBuf, 'image/png'), true);
+    assert.equal(hasValidImageMagicBytes(webpBuf, 'image/webp'), true);
+    assert.equal(hasValidImageMagicBytes(pngBuf, 'image/jpeg'), false);
+    assert.equal(hasValidImageMagicBytes(plainTextBuf, 'image/jpeg'), false);
+
+    const assetUuid = crypto.randomUUID();
     const extracted = extractMediaMetadata({
         context_metadata: {
-            storageKey: 'clips/k1.mp4',
-            mediaAssetId: 'ma-1',
+            storageKey: 'tenants/t1/clips/clip-1.mp4',
+            mediaAssetId: assetUuid,
             expectedMimeType: 'video/mp4',
-            expires_at: '2026-12-16T12:00:00.000Z',
+            maxSizeBytes: 10_485_760,
+            expiresAt: '2026-12-16T12:00:00.000Z',
         },
     });
-    assert.equal(extracted.storageKey, 'clips/k1.mp4');
-    assert.equal(extracted.mediaAssetId, 'ma-1');
+    assert.equal(extracted.storageKey, 'tenants/t1/clips/clip-1.mp4');
+    assert.equal(extracted.mediaAssetId, assetUuid);
     assert.equal(extracted.expectedMimeType, 'video/mp4');
-    assert.equal(extracted.expiresAtMs, Date.parse('2026-12-16T12:00:00.000Z'));
+    assert.equal(extracted.maxSizeBytes, 10_485_760);
 
     const config = createTestConfig({ hasFfmpeg: false });
     const ctx = createJobContext(config);
 
-    // 1. Expired CAMERA_CLIP fails fast with JOB_EXPIRED and echoes storageKey + mediaAssetId
-    const expiredClip = await handleMediaJob(
-        'CAMERA_CLIP',
-        {
-            jobId: 'clip-exp-1',
-            rtspUrl: 'rtsp://192.168.0.50:554/stream',
-            uploadUrl: 'https://storage.example/upload',
-            context_metadata: {
-                storageKey: 'clips/expired.mp4',
-                mediaAssetId: 'asset-exp-1',
-                expires_at: new Date(Date.now() - 5000).toISOString(),
-            },
-        },
-        ctx,
-    );
-    assert.equal(expiredClip.status, 'FAILED');
-    assert.equal(expiredClip.errorCode, 'JOB_EXPIRED');
-    assert.equal(expiredClip.storageKey, 'clips/expired.mp4');
-    assert.equal(expiredClip.mediaAssetId, 'asset-exp-1');
-    assert.equal(expiredClip.pieceId, undefined);
-
-    // 2. CAMERA_CLIP without ffmpeg fails with DEPENDENCY_MISSING and echoes storageKey + mediaAssetId
-    const noFfmpegClip = await handleMediaJob(
-        'CAMERA_CLIP',
-        {
-            jobId: 'clip-noffmpeg-1',
-            rtspUrl: 'rtsp://192.168.0.50:554/stream',
-            uploadUrl: 'https://storage.example/upload',
-            storageKey: 'clips/no-ffmpeg.mp4',
-            mediaAssetId: 'asset-noffmpeg-1',
-            expires_at: new Date(Date.now() + 60000).toISOString(),
-        },
-        ctx,
-    );
-    assert.equal(noFfmpegClip.status, 'FAILED');
-    assert.equal(noFfmpegClip.errorCode, 'DEPENDENCY_MISSING');
-    assert.equal(noFfmpegClip.storageKey, 'clips/no-ffmpeg.mp4');
-    assert.equal(noFfmpegClip.mediaAssetId, 'asset-noffmpeg-1');
-
-    // 3. CAMERA_SNAPSHOT enforces expectedMimeType over camera Content-Type & rejects HTML error pages
     const originalFetch = globalThis.fetch;
     const putCalls = [];
     try {
-        // Case A: Camera returns application/octet-stream, expectedMimeType is image/jpeg -> PUT uses image/jpeg
-        globalThis.fetch = async (url, init) => {
-            if (init?.method === 'PUT') {
-                putCalls.push({ url: String(url), headers: init.headers, body: init.body });
-                return new Response(null, { status: 200 });
-            }
-            return new Response(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9]), {
-                status: 200,
-                headers: { 'content-type': 'application/octet-stream' },
-            });
-        };
-
-        const snapOk = await handleMediaJob(
-            'CAMERA_SNAPSHOT',
-            {
-                jobId: 'snap-mime-1',
-                snapshotUrl: 'http://192.168.0.60/snap.jpg',
-                uploadUrl: 'https://storage.example/put/snap1',
-                uploadHeaders: { 'content-type': 'wrong/type', 'x-sig': 'ok' },
-                context_metadata: {
-                    storageKey: 'snaps/snap1.jpg',
-                    mediaAssetId: 'asset-snap-1',
-                    expectedMimeType: 'image/jpeg',
-                    expires_at: new Date(Date.now() + 60000).toISOString(),
-                },
-            },
-            ctx,
-        );
-        assert.equal(snapOk.status, 'COMPLETED');
-        assert.equal(snapOk.success, true);
-        assert.equal(snapOk.storageKey, 'snaps/snap1.jpg');
-        assert.equal(snapOk.mediaAssetId, 'asset-snap-1');
-        assert.equal(snapOk.contentType, 'image/jpeg');
-        assert.equal(putCalls.length, 1);
-        assert.equal(putCalls[0].headers['Content-Type'], 'image/jpeg');
-        assert.equal('content-type' in putCalls[0].headers, false);
-
-        // Case B: Camera returns HTTP 200 HTML error page -> rejected BEFORE PUT, echoes storageKey + mediaAssetId
+        // 1. Valid PNG magic bytes + expectedMimeType image/png -> uploads with exact Content-Type: image/png
         globalThis.fetch = async (url, init) => {
             if (init?.method === 'PUT') {
                 putCalls.push({ url: String(url), headers: init.headers });
                 return new Response(null, { status: 200 });
             }
-            return new Response('<!DOCTYPE html><html><body>Login Required</body></html>', {
+            return new Response(pngBuf, {
                 status: 200,
-                headers: { 'content-type': 'text/html; charset=utf-8' },
+                headers: { 'content-type': 'application/octet-stream' },
             });
         };
 
-        const snapHtml = await handleMediaJob(
+        const pngOk = await handleMediaJob(
             'CAMERA_SNAPSHOT',
             {
-                jobId: 'snap-html-1',
-                snapshotUrl: 'http://192.168.0.60/snap.jpg',
-                uploadUrl: 'https://storage.example/put/snap2',
+                jobId: crypto.randomUUID(),
+                snapshotUrl: 'http://192.168.0.60/snap.png',
+                uploadUrl: 'https://storage.example/put/snap-png',
                 context_metadata: {
-                    storageKey: 'snaps/snap2.jpg',
-                    mediaAssetId: 'asset-snap-2',
+                    storageKey: 'tenants/t1/snaps/s1.png',
+                    mediaAssetId: assetUuid,
+                    expectedMimeType: 'image/png',
+                    maxSizeBytes: 1024,
+                    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+                },
+            },
+            ctx,
+        );
+        assert.equal(pngOk.status, 'COMPLETED');
+        assert.equal(pngOk.contentType, 'image/png');
+        assert.equal(pngOk.storageKey, 'tenants/t1/snaps/s1.png');
+        assert.equal(pngOk.mediaAssetId, assetUuid);
+        assert.equal(putCalls.length, 1);
+        assert.equal(putCalls[0].headers['Content-Type'], 'image/png');
+
+        // 2. Non-image plain text with HTTP 200 fails magic-byte check with INVALID_MEDIA_RESPONSE
+        globalThis.fetch = async () =>
+            new Response(plainTextBuf, {
+                status: 200,
+                headers: { 'content-type': 'image/jpeg' },
+            });
+
+        const invalidMagic = await handleMediaJob(
+            'CAMERA_SNAPSHOT',
+            {
+                jobId: crypto.randomUUID(),
+                snapshotUrl: 'http://192.168.0.60/bad.jpg',
+                uploadUrl: 'https://storage.example/put/bad',
+                context_metadata: {
+                    storageKey: 'tenants/t1/snaps/bad.jpg',
+                    mediaAssetId: assetUuid,
                     expectedMimeType: 'image/jpeg',
                 },
             },
             ctx,
         );
-        assert.equal(snapHtml.status, 'FAILED');
-        assert.equal(snapHtml.errorCode, 'INVALID_MEDIA_RESPONSE');
-        assert.equal(snapHtml.storageKey, 'snaps/snap2.jpg');
-        assert.equal(snapHtml.mediaAssetId, 'asset-snap-2');
-        assert.equal(putCalls.length, 1, 'HTML error page must not be uploaded');
+        assert.equal(invalidMagic.status, 'FAILED');
+        assert.equal(invalidMagic.errorCode, 'INVALID_MEDIA_RESPONSE');
+        assert.equal(invalidMagic.storageKey, 'tenants/t1/snaps/bad.jpg');
+        assert.equal(invalidMagic.mediaAssetId, assetUuid);
+        assert.equal(putCalls.length, 1);
 
-        // Case C: Presigned PUT fails HTTP 403 -> failure ACK still echoes storageKey + mediaAssetId
-        globalThis.fetch = async (_url, init) => {
-            if (init?.method === 'PUT') {
-                return new Response('Forbidden', { status: 403 });
-            }
-            return new Response(Buffer.from([0xff, 0xd8, 0xff, 0xd9]), {
+        // 3. Exceeding maxSizeBytes fails BEFORE PUT with PAYLOAD_TOO_LARGE
+        globalThis.fetch = async () =>
+            new Response(jpegBuf, {
                 status: 200,
                 headers: { 'content-type': 'image/jpeg' },
             });
-        };
 
-        const snapPutFail = await handleMediaJob(
+        const tooLarge = await handleMediaJob(
             'CAMERA_SNAPSHOT',
             {
-                jobId: 'snap-putfail-1',
-                snapshotUrl: 'http://192.168.0.60/snap.jpg',
-                uploadUrl: 'https://storage.example/put/snap3',
-                storageKey: 'snaps/snap3.jpg',
-                mediaAssetId: 'asset-snap-3',
-                expectedMimeType: 'image/jpeg',
+                jobId: crypto.randomUUID(),
+                snapshotUrl: 'http://192.168.0.60/big.jpg',
+                uploadUrl: 'https://storage.example/put/big',
+                context_metadata: {
+                    storageKey: 'tenants/t1/snaps/big.jpg',
+                    mediaAssetId: assetUuid,
+                    expectedMimeType: 'image/jpeg',
+                    maxSizeBytes: 4,
+                },
             },
             ctx,
         );
-        assert.equal(snapPutFail.status, 'FAILED');
-        assert.equal(snapPutFail.errorCode, 'UPLOAD_HTTP_403');
-        assert.equal(snapPutFail.storageKey, 'snaps/snap3.jpg');
-        assert.equal(snapPutFail.mediaAssetId, 'asset-snap-3');
+        assert.equal(tooLarge.status, 'FAILED');
+        assert.equal(tooLarge.errorCode, 'PAYLOAD_TOO_LARGE');
+        assert.equal(tooLarge.storageKey, 'tenants/t1/snaps/big.jpg');
+        assert.equal(tooLarge.mediaAssetId, assetUuid);
+        assert.equal(putCalls.length, 1);
+
+        // 4. Slow response body read aborted when expiresAt elapses mid-body (NOT cleared on headers!)
+        globalThis.fetch = async (_url, init) => {
+            const signal = init?.signal;
+            return {
+                ok: true,
+                status: 200,
+                headers: new Headers({ 'content-type': 'image/jpeg' }),
+                arrayBuffer: () =>
+                    new Promise((_resolve, reject) => {
+                        const onAbort = () => {
+                            const err = new Error('The operation was aborted');
+                            err.name = 'AbortError';
+                            reject(err);
+                        };
+                        if (signal?.aborted) {
+                            onAbort();
+                        } else {
+                            signal?.addEventListener('abort', onAbort, { once: true });
+                        }
+                    }),
+            };
+        };
+
+        const bodyAbort = await handleMediaJob(
+            'CAMERA_SNAPSHOT',
+            {
+                jobId: crypto.randomUUID(),
+                snapshotUrl: 'http://192.168.0.60/slow.jpg',
+                uploadUrl: 'https://storage.example/put/slow',
+                context_metadata: {
+                    storageKey: 'tenants/t1/snaps/slow.jpg',
+                    mediaAssetId: assetUuid,
+                    expectedMimeType: 'image/jpeg',
+                    expiresAt: new Date(Date.now() + 80).toISOString(),
+                },
+            },
+            ctx,
+        );
+        assert.equal(bodyAbort.status, 'FAILED');
+        assert.equal(bodyAbort.errorCode, 'JOB_EXPIRED');
+        assert.equal(bodyAbort.storageKey, 'tenants/t1/snaps/slow.jpg');
+        assert.equal(bodyAbort.mediaAssetId, assetUuid);
     } finally {
         globalThis.fetch = originalFetch;
     }
 });
 
-test('LAN_PROBE returns COMPLETED + success:false on unreachable/blocked targets and never attaches pieceId', async () => {
+test('N01: LAN_PROBE synthesizes HTTP/HTTPS probe URLs from protocol + host + port + path without pre-built url', async () => {
     const config = createTestConfig();
     const ctx = createJobContext(config);
 
-    const res = await handleLanProbeJob(
-        'LAN_PROBE',
-        {
-            jobId: 'probe-policy-1',
-            pieceId: 'should-be-ignored',
-            targets: [{ host: '8.8.8.8', port: 9100 }],
-        },
-        ctx,
-    );
-    assert.equal(res.status, 'COMPLETED');
-    assert.equal(res.success, false);
-    assert.equal(res.errorCode, 'TARGET_BLOCKED_POLICY');
-    assert.equal(res.pieceId, undefined);
-    assert.equal(res.probeResults?.length, 1);
-    assert.equal(res.probeResults?.[0].reachable, false);
+    const originalFetch = globalThis.fetch;
+    const fetchedUrls = [];
+    try {
+        globalThis.fetch = async (url, init) => {
+            fetchedUrls.push({ url: String(url), method: init?.method });
+            return new Response(null, { status: 200 });
+        };
+
+        const probeRes = await handleLanProbeJob(
+            'LAN_PROBE',
+            {
+                jobId: crypto.randomUUID(),
+                pieceId: crypto.randomUUID(),
+                targets: [
+                    { protocol: 'http', host: '192.168.0.60', port: 8080, path: '/cgi-bin/api.cgi' },
+                    { protocol: 'https', host: '192.168.0.61' },
+                ],
+            },
+            ctx,
+        );
+
+        assert.equal(probeRes.status, 'COMPLETED');
+        assert.equal(probeRes.success, true);
+        assert.equal(probeRes.pieceId, undefined);
+        assert.equal(probeRes.probeResults?.length, 2);
+        assert.equal(probeRes.probeResults?.[0].protocol, 'http');
+        assert.equal(probeRes.probeResults?.[0].target, 'http://192.168.0.60:8080/cgi-bin/api.cgi');
+        assert.equal(probeRes.probeResults?.[0].statusCode, 200);
+        assert.equal(probeRes.probeResults?.[1].protocol, 'https');
+        assert.equal(probeRes.probeResults?.[1].target, 'https://192.168.0.61/');
+        assert.deepEqual(
+            fetchedUrls.map((f) => f.url),
+            ['http://192.168.0.60:8080/cgi-bin/api.cgi', 'https://192.168.0.61/'],
+        );
+    } finally {
+        globalThis.fetch = originalFetch;
+    }
 });

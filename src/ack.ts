@@ -3,6 +3,9 @@ import type { RelayConfig } from './config.js';
 import { logger } from './logger.js';
 import { redactTextCredentials } from './network.js';
 
+export const MAX_ACK_RESPONSE_BODY_CHARS = 32_768;
+export const MAX_ACK_ERROR_CHARS = 500;
+
 export type ProbeTargetResult = {
     target: string;
     host: string;
@@ -56,6 +59,11 @@ export type AckPayload = {
 
 const ACK_TIMEOUT_MS = 10000;
 
+function clampString(value: string, maxChars: number): string {
+    if (value.length <= maxChars) return value;
+    return value.slice(0, maxChars);
+}
+
 export function buildAckBody(config: Pick<RelayConfig, 'version'>, payload: AckPayload): Record<string, unknown> {
     const body: Record<string, unknown> = {
         status: payload.status,
@@ -70,10 +78,14 @@ export function buildAckBody(config: Pick<RelayConfig, 'version'>, payload: AckP
         body.pieceIds = payload.pieceIds;
     }
 
-    if (payload.error) {
-        const safeError = redactTextCredentials(payload.error);
+    if (payload.error || payload.errorMessage) {
+        const rawError = payload.error || payload.errorMessage || '';
+        const safeError = clampString(redactTextCredentials(rawError), MAX_ACK_ERROR_CHARS);
+        const safeErrorMessage = payload.errorMessage
+            ? clampString(redactTextCredentials(payload.errorMessage), MAX_ACK_ERROR_CHARS)
+            : safeError;
         body.error = safeError;
-        body.errorMessage = payload.errorMessage ? redactTextCredentials(payload.errorMessage) : safeError;
+        body.errorMessage = safeErrorMessage;
     }
 
     // Additive optional fields (only included when defined)
@@ -95,9 +107,7 @@ export function buildAckBody(config: Pick<RelayConfig, 'version'>, payload: AckP
         'contentType',
         'bytesUploaded',
         'durationMs',
-        'probeResults',
         'httpStatus',
-        'responseBody',
     ];
 
     for (const key of optionalFields) {
@@ -106,12 +116,26 @@ export function buildAckBody(config: Pick<RelayConfig, 'version'>, payload: AckP
         }
     }
 
+    if (payload.probeResults !== undefined) {
+        body.probeResults = payload.probeResults.map((entry) =>
+            entry.error
+                ? {
+                      ...entry,
+                      error: clampString(redactTextCredentials(entry.error), MAX_ACK_ERROR_CHARS),
+                  }
+                : entry,
+        );
+    }
+
+    if (payload.responseBody !== undefined) {
+        body.responseBody = clampString(payload.responseBody, MAX_ACK_RESPONSE_BODY_CHARS);
+    }
+
     return body;
 }
 
 export async function sendAck(config: RelayConfig, payload: AckPayload): Promise<boolean> {
     const body = buildAckBody(config, payload);
-
     const ackUrl = `${config.serverUrl}/api/stations/${config.stationId}/ack`;
     const serialized = JSON.stringify(body);
 

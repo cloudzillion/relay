@@ -87,6 +87,8 @@ export type JobTargetHints = {
     driver?: string;
     impactMode?: boolean;
     columns?: number | string;
+    isStandalone?: boolean;
+    stationId?: string | null;
     printer?: RawPrinterInput;
 };
 
@@ -180,12 +182,17 @@ export class PrinterRegistry {
     private byLane = new Map<string, PrinterProfile>();
     private allPrinters: PrinterProfile[] = [];
     private defaultPrinter?: PrinterProfile;
+    private hasAuthoritativeConfig = false;
     private readonly fallbackHost?: string;
     private readonly fallbackPort?: number;
 
     constructor(fallbackHost?: string, fallbackPort?: number) {
         this.fallbackHost = fallbackHost?.trim() || undefined;
         this.fallbackPort = fallbackPort;
+    }
+
+    hasAuthoritativeSnapshot(): boolean {
+        return this.hasAuthoritativeConfig;
     }
 
     /**
@@ -240,6 +247,7 @@ export class PrinterRegistry {
             return this.listPrinters();
         }
 
+        this.hasAuthoritativeConfig = true;
         this.byId.clear();
         this.byLane.clear();
         this.allPrinters = nextList;
@@ -306,8 +314,26 @@ export class PrinterRegistry {
                   ? hints.printer.impactMode
                   : undefined;
         const requestedColumns = parseOptionalColumns(hints.columns ?? hints.printer?.columns);
+        const isStandaloneBypass = hints.isStandalone === true || hints.stationId === null;
 
-        // 1. Explicit per-job host/port/protocol (highest priority; supports standalone devices)
+        // B02: Once an authoritative STATION_CONFIG / CONFIG_UPDATE snapshot has been received,
+        // reject jobs targeting a removed/unknown explicit printer ID or lane EVEN IF the job
+        // carries a stale printerIp/host — unless explicitly flagged standalone (isStandalone: true
+        // or stationId: null).
+        if (this.hasAuthoritativeConfig && !isStandaloneBypass) {
+            if (lookupIds.length > 0) {
+                const knownById = lookupIds.some((id) => this.byId.has(id));
+                if (!knownById) {
+                    return null;
+                }
+            } else if (requestedLane) {
+                if (!this.byLane.has(requestedLane)) {
+                    return null;
+                }
+            }
+        }
+
+        // 1. Explicit per-job host/port/protocol (permitted for standalone devices, pre-config, or verified routes)
         const jobHostRaw = (
             hints.printerIp ||
             hints.host ||

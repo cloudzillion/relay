@@ -25,6 +25,8 @@ export type PrintJobData = {
     jobId?: string;
     jobType?: string;
     isTagJob?: boolean;
+    isStandalone?: boolean;
+    stationId?: string | null;
     printerId?: string;
     hardwareDeviceId?: string;
     targetDeviceId?: string;
@@ -136,6 +138,8 @@ export async function handlePrintJob(
             driver: data.driver,
             impactMode: data.impactMode,
             columns: data.columns,
+            isStandalone: data.isStandalone,
+            stationId: data.stationId,
             printer: data.printer,
         },
         defaultLane,
@@ -144,7 +148,7 @@ export async function handlePrintJob(
     if (!target) {
         const errorCode = requestedSelector ? 'PRINTER_NOT_FOUND' : 'NO_PRINTER_TARGET';
         const error = requestedSelector
-            ? `Target printer "${requestedSelector}" was not found in the active station registry and no explicit printer IP was provided.`
+            ? `Target printer "${requestedSelector}" is not present in the active station registry.`
             : 'No target printer IP could be resolved from job payload, live station config, or PRINTER_IP fallback.';
         logger.error(`✗ ${eventType} [${label}] failed (${errorCode}): ${error}`);
         return {

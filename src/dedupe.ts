@@ -1,53 +1,147 @@
 // src/dedupe.ts
+import type { AckPayload } from './ack.js';
+
+export const DEFAULT_DEDUPE_MAX_ENTRIES = 500;
+export const DEFAULT_DEDUPE_TTL_MS = 15 * 60 * 1000; // 15 minutes
+
+export type DedupeLookupResult<T = AckPayload> =
+    | { status: 'new' }
+    | { status: 'in_flight' }
+    | { status: 'completed'; ack?: T };
+
+type DedupeEntry<T> = {
+    status: 'in_flight' | 'completed';
+    updatedAt: number;
+    ack?: T;
+};
+
+function cleanToken(value: unknown): string | undefined {
+    if (typeof value === 'string') {
+        const trimmed = value.trim();
+        return trimmed.length > 0 ? trimmed : undefined;
+    }
+    if (typeof value === 'number' && Number.isFinite(value)) {
+        return String(value);
+    }
+    return undefined;
+}
 
 /**
- * Bounded LRU cache of recently handled job IDs to prevent duplicate execution
- * if the SSE stream reconnects and replays an already-processed job.
+ * Builds an attempt-scoped deduplication key:
+ *   `${jobId}:${attemptKey}` (falling back to `${jobId}:${dispatchedAt ?? retryCount ?? 'initial'}`).
+ * Returns undefined when no `jobId` is present on the job payload.
  */
-export class JobDeduplicator {
-    private readonly maxEntries: number;
-    private readonly seen = new Map<string, number>();
+export function buildAttemptDedupeKey(data: Record<string, unknown>): string | undefined {
+    const jobId = cleanToken(data.jobId);
+    if (!jobId) return undefined;
 
-    constructor(maxEntries = 500) {
+    const attempt =
+        cleanToken(data.attemptKey) ??
+        cleanToken(data.attempt_key) ??
+        cleanToken(data.dispatchedAt) ??
+        cleanToken(data.dispatched_at) ??
+        cleanToken(data.retryCount) ??
+        cleanToken(data.retry_count) ??
+        'initial';
+
+    return `${jobId}:${attempt}`;
+}
+
+/**
+ * Bounded LRU + TTL cache keyed by `${jobId}:${attemptKey}` that prevents duplicate physical
+ * execution on lost-ACK redeliveries while allowing manual retries with a new `attemptKey`,
+ * and caches terminal ACK payloads for immediate lost-ACK replay.
+ */
+export class JobDeduplicator<T = AckPayload> {
+    private readonly maxEntries: number;
+    private readonly ttlMs: number;
+    private readonly entries = new Map<string, DedupeEntry<T>>();
+
+    constructor(maxEntries = DEFAULT_DEDUPE_MAX_ENTRIES, ttlMs = DEFAULT_DEDUPE_TTL_MS) {
         this.maxEntries = Math.max(1, maxEntries);
+        this.ttlMs = Math.max(1, ttlMs);
+    }
+
+    private pruneExpired(now: number): void {
+        for (const [key, entry] of this.entries) {
+            if (now - entry.updatedAt > this.ttlMs) {
+                this.entries.delete(key);
+            }
+        }
+    }
+
+    private touch(key: string, entry: DedupeEntry<T>): void {
+        this.entries.delete(key);
+        this.entries.set(key, entry);
+        while (this.entries.size > this.maxEntries) {
+            const oldestKey = this.entries.keys().next().value;
+            if (oldestKey === undefined) break;
+            this.entries.delete(oldestKey);
+        }
+    }
+
+    check(key?: string, now = Date.now()): DedupeLookupResult<T> {
+        if (!key || !key.trim()) {
+            return { status: 'new' };
+        }
+        const normalized = key.trim();
+        const entry = this.entries.get(normalized);
+        if (!entry) {
+            return { status: 'new' };
+        }
+        if (now - entry.updatedAt > this.ttlMs) {
+            this.entries.delete(normalized);
+            return { status: 'new' };
+        }
+        // Refresh LRU recency without extending TTL window artificially
+        this.entries.delete(normalized);
+        this.entries.set(normalized, entry);
+        if (entry.status === 'completed') {
+            return { status: 'completed', ack: entry.ack };
+        }
+        return { status: 'in_flight' };
+    }
+
+    markInFlight(key?: string, now = Date.now()): void {
+        if (!key || !key.trim()) return;
+        this.pruneExpired(now);
+        this.touch(key.trim(), { status: 'in_flight', updatedAt: now });
+    }
+
+    recordCompletedAck(key: string | undefined, ack: T, now = Date.now()): void {
+        if (!key || !key.trim()) return;
+        this.pruneExpired(now);
+        this.touch(key.trim(), { status: 'completed', updatedAt: now, ack });
+    }
+
+    release(key?: string): void {
+        if (!key || !key.trim()) return;
+        this.entries.delete(key.trim());
     }
 
     /**
-     * Checks whether the jobId has already been accepted/completed.
-     * If not seen, records it and returns false. If already present, refreshes LRU order and returns true.
+     * Backwards-compatible boolean helper.
      */
-    isDuplicateAndRecord(jobId?: string): boolean {
-        if (!jobId || !jobId.trim()) {
-            return false;
-        }
-        const key = jobId.trim();
-        if (this.seen.has(key)) {
-            const ts = this.seen.get(key)!;
-            this.seen.delete(key);
-            this.seen.set(key, ts);
+    isDuplicateAndRecord(key?: string, now = Date.now()): boolean {
+        if (!key || !key.trim()) return false;
+        const found = this.check(key, now);
+        if (found.status !== 'new') {
             return true;
         }
-
-        this.seen.set(key, Date.now());
-        if (this.seen.size > this.maxEntries) {
-            const oldestKey = this.seen.keys().next().value;
-            if (oldestKey !== undefined) {
-                this.seen.delete(oldestKey);
-            }
-        }
+        this.markInFlight(key, now);
         return false;
     }
 
-    has(jobId?: string): boolean {
-        if (!jobId || !jobId.trim()) return false;
-        return this.seen.has(jobId.trim());
+    has(key?: string, now = Date.now()): boolean {
+        return this.check(key, now).status !== 'new';
     }
 
-    size(): number {
-        return this.seen.size;
+    size(now = Date.now()): number {
+        this.pruneExpired(now);
+        return this.entries.size;
     }
 
     clear(): void {
-        this.seen.clear();
+        this.entries.clear();
     }
 }

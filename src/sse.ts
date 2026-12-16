@@ -1,8 +1,16 @@
 // src/sse.ts
 import EventSource from 'eventsource';
-import { sendAck } from './ack.js';
+import http from 'http';
+import https from 'https';
+import net from 'net';
+import { sendAck, type AckPayload } from './ack.js';
 import type { RelayConfig } from './config.js';
-import { JobDeduplicator } from './dedupe.js';
+import {
+    buildAttemptDedupeKey,
+    DEFAULT_DEDUPE_MAX_ENTRIES,
+    DEFAULT_DEDUPE_TTL_MS,
+    JobDeduplicator,
+} from './dedupe.js';
 import { CAPABILITY_HANDLERS, JOB_EVENT_NAMES, isJobEventType } from './handlers/index.js';
 import { extractMediaMetadata } from './handlers/media.js';
 import { isTagPrintEvent } from './handlers/print.js';
@@ -24,6 +32,15 @@ const CONFIG_EVENT_NAMES = [
 const CONFIG_EVENT_SET = new Set<string>(CONFIG_EVENT_NAMES);
 const KEEPALIVE_EVENTS = new Set<string>(['PING', 'HEARTBEAT', 'KEEPALIVE', 'KEEP-ALIVE']);
 const MEDIA_EVENTS = new Set<JobEventType>(['CAMERA_SNAPSHOT', 'CAMERA_CLIP', 'LOCAL_FETCH']);
+
+type AgentCreateConnection = (
+    options: Record<string, unknown>,
+    cb?: (err: Error | null, socket?: net.Socket) => void,
+) => net.Socket;
+
+type ExtendedEventSourceInit = EventSource.EventSourceInitDict & {
+    createConnection?: AgentCreateConnection;
+};
 
 function capabilityForEvent(eventType: JobEventType): string {
     if (eventType === 'CAMERA_SNAPSHOT') return 'camera.snapshot';
@@ -67,7 +84,7 @@ export function startRelayStream(config: RelayConfig): () => void {
     const registry = new PrinterRegistry(config.fallbackPrinterIp, config.fallbackPrinterPort);
     const printerQueue = new PrinterQueueManager();
     const mediaQueue = new BoundedAsyncQueue(config.maxConcurrentMediaJobs);
-    const deduplicator = new JobDeduplicator(500);
+    const deduplicator = new JobDeduplicator<AckPayload>(DEFAULT_DEDUPE_MAX_ENTRIES, DEFAULT_DEDUPE_TTL_MS);
 
     const jobContext: RelayJobContext = {
         config,
@@ -77,6 +94,7 @@ export function startRelayStream(config: RelayConfig): () => void {
     };
 
     let es: EventSource | null = null;
+    let activeSocket: net.Socket | null = null;
     let isTerminated = false;
     let tickerTimer: NodeJS.Timeout | null = null;
     let reconnectTimer: NodeJS.Timeout | null = null;
@@ -95,6 +113,7 @@ export function startRelayStream(config: RelayConfig): () => void {
     let secondsUntilNextPing = EXPECTED_PING_INTERVAL_SEC;
     let connectionUptimeSec = 0;
     let isConnected = false;
+    let lastActivityAt = 0;
 
     function renderStatusLine(): void {
         if (!process.stdout.isTTY || !isConnected) return;
@@ -151,6 +170,8 @@ export function startRelayStream(config: RelayConfig): () => void {
         watchdogTimer = setTimeout(() => {
             watchdogTimer = null;
             if (isTerminated) return;
+            const silentMs = lastActivityAt > 0 ? Date.now() - lastActivityAt : timeoutMs;
+            logger.debug(`SSE inactivity watchdog fired after ${silentMs}ms without traffic.`);
             isConnected = false;
             stopTicker();
             stopHeartbeatPost();
@@ -159,8 +180,24 @@ export function startRelayStream(config: RelayConfig): () => void {
     }
 
     function recordStreamActivity(): void {
+        lastActivityAt = Date.now();
         secondsUntilNextPing = EXPECTED_PING_INTERVAL_SEC;
         resetWatchdog();
+    }
+
+    // Observes raw incoming bytes on the established SSE socket so SSE comment lines (`: ping`)
+    // also reset `lastActivityAt` and the inactivity watchdog (B01).
+    const onSocketData = (chunk: Buffer): void => {
+        if (isConnected && chunk && chunk.length > 0) {
+            recordStreamActivity();
+        }
+    };
+
+    function cleanupSocketObserver(): void {
+        if (activeSocket) {
+            activeSocket.off('data', onSocketData);
+            activeSocket = null;
+        }
     }
 
     function stopHeartbeatPost(): void {
@@ -267,17 +304,33 @@ export function startRelayStream(config: RelayConfig): () => void {
 
         const data = rawPayload as Record<string, unknown>;
         const jobId = typeof data.jobId === 'string' && data.jobId.trim() ? data.jobId.trim() : undefined;
+        const dedupeKey = buildAttemptDedupeKey(data);
 
-        if (jobId && deduplicator.isDuplicateAndRecord(jobId)) {
-            logger.info(`Skipping duplicate ${eventType} [jobId=${jobId}] (already processed).`);
-            return;
+        if (dedupeKey) {
+            const existing = deduplicator.check(dedupeKey);
+            if (existing.status === 'in_flight') {
+                logger.info(`Skipping duplicate in-flight ${eventType} [${dedupeKey}].`);
+                return;
+            }
+            if (existing.status === 'completed') {
+                if (existing.ack) {
+                    logger.info(
+                        `Replaying cached terminal ACK for duplicate ${eventType} [${dedupeKey}] without re-executing.`,
+                    );
+                    void sendAck(config, existing.ack);
+                } else {
+                    logger.info(`Skipping already-completed ${eventType} [${dedupeKey}].`);
+                }
+                return;
+            }
+            deduplicator.markInFlight(dedupeKey);
         }
 
         const handler = CAPABILITY_HANDLERS[eventType];
         void (async () => {
+            let ack: AckPayload;
             try {
-                const ack = await handler(eventType, data, jobContext);
-                await sendAck(config, ack);
+                ack = await handler(eventType, data, jobContext);
             } catch (err: unknown) {
                 const message = err instanceof Error ? err.message : String(err);
                 logger.error(`Unhandled error executing ${eventType}: ${message}`);
@@ -287,7 +340,7 @@ export function startRelayStream(config: RelayConfig): () => void {
                         ? data.pieceId.trim()
                         : undefined;
 
-                await sendAck(config, {
+                ack = {
                     jobId,
                     pieceId,
                     capability: capabilityForEvent(eventType),
@@ -297,7 +350,17 @@ export function startRelayStream(config: RelayConfig): () => void {
                     success: false,
                     errorCode: 'HANDLER_EXCEPTION',
                     error: message,
-                });
+                };
+            }
+
+            const delivered = await sendAck(config, ack);
+            if (dedupeKey) {
+                // Cache terminal ACK per `${jobId}:${attemptKey}` so lost-ACK redelivery replays the
+                // cached ACK without repeating physical print/capture, while a new attemptKey executes normally.
+                deduplicator.recordCompletedAck(dedupeKey, ack);
+                if (!delivered) {
+                    logger.debug(`Cached terminal ACK for [${dedupeKey}] for lost-ACK replay recovery.`);
+                }
             }
         })();
     }
@@ -354,6 +417,7 @@ export function startRelayStream(config: RelayConfig): () => void {
 
         clearWatchdog();
         stopHeartbeatPost();
+        cleanupSocketObserver();
 
         if (es) {
             es.close();
@@ -381,15 +445,44 @@ export function startRelayStream(config: RelayConfig): () => void {
     function initEventSource(): void {
         if (isTerminated) return;
 
-        es = new EventSource(streamUrl, {
+        cleanupSocketObserver();
+
+        const createObservedConnection: AgentCreateConnection = (options, oncreate) => {
+            cleanupSocketObserver();
+            const proto = typeof options.protocol === 'string' ? options.protocol : new URL(streamUrl).protocol;
+            const isHttps = proto === 'https:';
+            const connectOpts: Record<string, unknown> = { ...options };
+            if (isHttps && !connectOpts.servername && typeof connectOpts.host === 'string') {
+                const hostOnly = connectOpts.host.split(':')[0];
+                if (hostOnly && !net.isIP(hostOnly)) {
+                    connectOpts.servername = hostOnly;
+                }
+            }
+            const agent = (isHttps ? https.globalAgent : http.globalAgent) as unknown as {
+                createConnection: AgentCreateConnection;
+            };
+            const socket = agent.createConnection(connectOpts, oncreate);
+            activeSocket = socket;
+            return socket;
+        };
+
+        const initDict: ExtendedEventSourceInit = {
             headers: buildRelayHeaders(config),
-        });
+            createConnection: createObservedConnection,
+        };
+
+        es = new EventSource(streamUrl, initDict);
         resetWatchdog();
 
         es.onopen = () => {
             isConnected = true;
             reconnectAttempt = 0;
             connectionUptimeSec = 0;
+            // Attach raw stream data observer after HTTP 200 opens so `: ping` comments reset lastActivityAt
+            if (activeSocket) {
+                activeSocket.off('data', onSocketData);
+                activeSocket.on('data', onSocketData);
+            }
             recordStreamActivity();
             logger.info('Connected to station stream. Ready for print, camera, and LAN jobs.');
             startTicker();
@@ -401,6 +494,7 @@ export function startRelayStream(config: RelayConfig): () => void {
             stopTicker();
             clearWatchdog();
             stopHeartbeatPost();
+            cleanupSocketObserver();
             const errObj = err as { status?: number; message?: string } | undefined;
             const status = errObj?.status
                 ? `HTTP ${errObj.status}`
@@ -468,6 +562,7 @@ export function startRelayStream(config: RelayConfig): () => void {
         stopTicker();
         clearWatchdog();
         stopHeartbeatPost();
+        cleanupSocketObserver();
         if (reconnectTimer) {
             clearTimeout(reconnectTimer);
             reconnectTimer = null;
