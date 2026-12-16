@@ -249,22 +249,22 @@ test('empty or whitespace-only CZ_* values fall back cleanly to CLOUDZILLION_* a
 });
 
 test('removed legacy unprefixed env names are ignored and loopback error references CZ_ALLOW_LOOPBACK_TARGETS', () => {
+    // Exercise every removed spelling without maintaining a second list of config names.
+    const unprefixed = Object.fromEntries(
+        Object.entries(ALL_CZ_OVERRIDES).map(([key, value]) => [key.slice('CZ_'.length), value]),
+    );
     const cfg = loadConfig({
-        env: {
-            ...BASE_REQUIRED_CZ,
-            CLOUD_BASE_URL: 'https://legacy.invalid',
-            PRINTER_IP: '192.168.4.200',
-            PRINTER_PORT: '9105',
-            LOG_LEVEL: 'debug',
-            PRINTER_TIMEOUT_MS: '15000',
-            MEDIA_TIMEOUT_MS: '120000',
-            MAX_CONCURRENT_MEDIA_JOBS: '8',
-            ALLOW_LOOPBACK_TARGETS: 'true',
-            ALLOW_NON_LAN_TARGETS: 'true',
-        },
+        env: { ...unprefixed, ...BASE_REQUIRED_CZ },
         detectFfmpegFn: () => false,
     });
 
+    assert.equal(cfg.stationId, BASE_REQUIRED_CZ.CZ_STATION_ID);
+    assert.equal(cfg.stationKey, BASE_REQUIRED_CZ.CZ_STATION_KEY);
+    assert.equal(cfg.version, PACKAGE_VERSION);
+    assert.equal(cfg.reconnectIntervalMs, 5000);
+    assert.equal(cfg.heartbeatWatchdogMs, 70000);
+    assert.equal(cfg.heartbeatIntervalMs, 30000);
+    assert.equal(cfg.heartbeatUrl, undefined);
     assert.equal(cfg.serverUrl, 'https://cloudzillion.com');
     assert.equal(cfg.fallbackPrinterIp, undefined);
     assert.equal(cfg.fallbackPrinterPort, undefined);

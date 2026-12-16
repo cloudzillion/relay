@@ -120,8 +120,8 @@ test('B01: pure comment-only (: ping) SSE traffic keeps idle connection alive wi
 });
 
 test('N05-R1: production wire contract — silent watchdog reconnect, TAG_JOB (TAG_ZPL), B02-R1 authoritative IP override & removal, attemptKey replay/retry, standalone TEST_PRINT, top-level camera snapshot, HTTP LAN_PROBE', async (t) => {
-    const STATION_ID = crypto.randomUUID();
-    const STATION_KEY = 'cloudzillion_live_integration_secret';
+    const stationUuid = crypto.randomUUID();
+    const stationSecret = 'cloudzillion_live_integration_secret';
     const RECEIPT_PRINTER_ID = crypto.randomUUID();
     const TAG_PRINTER_ID = crypto.randomUUID();
     const RECEIPT_HW_ID = crypto.randomUUID();
@@ -154,7 +154,7 @@ test('N05-R1: production wire contract — silent watchdog reconnect, TAG_JOB (T
     const httpServer = http.createServer((req, res) => {
         const url = new URL(req.url, 'http://127.0.0.1');
 
-        if (req.method === 'GET' && url.pathname === `/api/stations/${STATION_ID}/stream`) {
+        if (req.method === 'GET' && url.pathname === `/api/stations/${stationUuid}/stream`) {
             res.writeHead(200, {
                 'Content-Type': 'text/event-stream',
                 'Cache-Control': 'no-cache',
@@ -166,7 +166,7 @@ test('N05-R1: production wire contract — silent watchdog reconnect, TAG_JOB (T
             return;
         }
 
-        if (req.method === 'POST' && url.pathname === `/api/stations/${STATION_ID}/ack`) {
+        if (req.method === 'POST' && url.pathname === `/api/stations/${stationUuid}/ack`) {
             const chunks = [];
             req.on('data', (c) => chunks.push(c));
             req.on('end', () => {
@@ -229,8 +229,8 @@ test('N05-R1: production wire contract — silent watchdog reconnect, TAG_JOB (T
     const stopStream = startRelayStream({
         version: '1.2.1',
         serverUrl: baseUrl,
-        stationId: STATION_ID,
-        stationKey: STATION_KEY,
+        stationId: stationUuid,
+        stationKey: stationSecret,
         fallbackPrinterIp: '127.0.0.1',
         fallbackPrinterPort: receiptPort,
         reconnectIntervalMs: 120,
@@ -253,7 +253,7 @@ test('N05-R1: production wire contract — silent watchdog reconnect, TAG_JOB (T
         await waitFor(() => streamConnections.length >= 2, 'watchdog-triggered reconnect #2', 4000);
 
         for (const conn of streamConnections.slice(0, 2)) {
-            assert.equal(conn.headers['x-station-key'], STATION_KEY);
+            assert.equal(conn.headers['x-station-key'], stationSecret);
             assert.equal(conn.headers['x-relay-version'], '1.2.1');
             assert.equal(conn.headers['x-relay-ffmpeg'], 'false');
             assert.equal(String(conn.headers['x-relay-capabilities']).includes('camera.clip'), false);
@@ -314,7 +314,7 @@ test('N05-R1: production wire contract — silent watchdog reconnect, TAG_JOB (T
                 jobId: tagJobId,
                 jobType: 'TAG_ZPL',
                 attemptKey: attempt1,
-                stationId: STATION_ID,
+                stationId: stationUuid,
                 pieceId,
                 printerId: TAG_PRINTER_ID,
                 rawBase64: Buffer.from('TAG-OK\n', 'ascii').toString('base64'),
@@ -394,7 +394,7 @@ test('N05-R1: production wire contract — silent watchdog reconnect, TAG_JOB (T
                 jobId: removedJobId,
                 jobType: 'TAG_ZPL',
                 attemptKey: '2026-12-16T12:02:00.000Z',
-                stationId: STATION_ID,
+                stationId: stationUuid,
                 pieceId: crypto.randomUUID(),
                 printerId: TAG_PRINTER_ID,
                 hardwareDeviceId: RECEIPT_HW_ID, // Removed printerId paired with valid receipt hardwareDeviceId
