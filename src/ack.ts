@@ -30,6 +30,7 @@ export type AckPayload = {
 
     // Additive optional telemetry & capability fields
     jobId?: string;
+    attemptKey?: string;
     capability?: string;
     printerId?: string;
     hardwareDeviceId?: string;
@@ -91,6 +92,7 @@ export function buildAckBody(config: Pick<RelayConfig, 'version'>, payload: AckP
     // Additive optional fields (only included when defined)
     const optionalFields: Array<keyof AckPayload> = [
         'jobId',
+        'attemptKey',
         'capability',
         'printerId',
         'hardwareDeviceId',

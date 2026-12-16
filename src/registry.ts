@@ -6,8 +6,10 @@ export type PrinterProfile = {
     printerId?: string;
     hardwareDeviceId?: string;
     targetDeviceId?: string;
+    deviceId?: string;
     name?: string;
     lane?: string;
+    lanes: string[];
     host: string;
     port: number;
     protocol: PrinterProtocol;
@@ -39,7 +41,9 @@ export type RawPrinterInput = {
     name?: string;
     label?: string;
     lane?: string;
+    lanes?: string[];
     role?: string;
+    roles?: string[];
     type?: string;
     host?: string;
     ip?: string;
@@ -122,6 +126,29 @@ function cleanId(raw?: string): string | undefined {
     return trimmed.length > 0 ? trimmed : undefined;
 }
 
+function collectLanes(input: RawPrinterInput, fallbackKey?: string): string[] {
+    const set = new Set<string>();
+    const add = (val?: string) => {
+        const normalized = normalizeLane(val);
+        if (normalized) set.add(normalized);
+    };
+
+    if (Array.isArray(input.lanes)) {
+        for (const l of input.lanes) add(l);
+    }
+    if (Array.isArray(input.roles)) {
+        for (const r of input.roles) add(r);
+    }
+    add(input.lane);
+    add(input.role);
+    add(input.type);
+    if (set.size === 0 && fallbackKey) {
+        add(fallbackKey);
+    }
+
+    return [...set];
+}
+
 function parsePrinterInput(input: RawPrinterInput, fallbackKey?: string): PrinterProfile | null {
     const rawHost = (input.host || input.printerIp || input.ip || input.ipAddress || '').trim();
     if (!rawHost) return null;
@@ -145,10 +172,12 @@ function parsePrinterInput(input: RawPrinterInput, fallbackKey?: string): Printe
             ? parsePortValue(explicitPort, parsedPortFromHost ?? DEFAULT_RAW_PORT)
             : (parsedPortFromHost ?? DEFAULT_RAW_PORT);
 
-    const hardwareDeviceId = cleanId(input.hardwareDeviceId || input.deviceId);
+    const hardwareDeviceId = cleanId(input.hardwareDeviceId);
     const targetDeviceId = cleanId(input.targetDeviceId);
-    const printerId = cleanId(input.printerId || input.id || hardwareDeviceId || targetDeviceId);
-    const lane = normalizeLane(input.lane || input.role || input.type || fallbackKey);
+    const deviceId = cleanId(input.deviceId);
+    const printerId = cleanId(input.printerId || input.id || hardwareDeviceId || targetDeviceId || deviceId);
+    const lanes = collectLanes(input, fallbackKey);
+    const lane = lanes[0];
     const name = cleanId(input.name || input.label);
     const protocol = normalizeProtocol(input.protocol || input.driver || input.emulation, 'escpos');
     const impactMode = typeof input.impactMode === 'boolean' ? input.impactMode : undefined;
@@ -156,10 +185,12 @@ function parsePrinterInput(input: RawPrinterInput, fallbackKey?: string): Printe
 
     return {
         printerId,
-        hardwareDeviceId,
+        hardwareDeviceId: hardwareDeviceId ?? deviceId,
         targetDeviceId,
+        deviceId,
         name,
         lane,
+        lanes,
         host,
         port,
         protocol,
@@ -169,16 +200,31 @@ function parsePrinterInput(input: RawPrinterInput, fallbackKey?: string): Printe
     };
 }
 
+function getProfileIds(profile: PrinterProfile): string[] {
+    const ids = new Set<string>();
+    if (profile.printerId) ids.add(profile.printerId);
+    if (profile.hardwareDeviceId) ids.add(profile.hardwareDeviceId);
+    if (profile.targetDeviceId) ids.add(profile.targetDeviceId);
+    if (profile.deviceId) ids.add(profile.deviceId);
+    return [...ids];
+}
+
 /**
  * Live in-memory station printer registry updated dynamically via SSE config events.
- * Resolves printer targets with strict fail-closed precedence:
- *   1. Explicit per-job host/port/protocol (works for standalone devices too)
- *   2. Explicit printer/device ID lookup (printerId / hardwareDeviceId / targetDeviceId) -> FAIL CLOSED (null) if absent
- *   3. Explicit/typed lane lookup (lane / role / RECEIPT_JOB / TAG_JOB / TAG_ZPL) -> FAIL CLOSED (null) if absent
- *   4. Only when neither explicit ID nor lane was requested: live default printer -> optional startup env fallback
+ *
+ * Resolution rules (B02-R1):
+ * - Once an authoritative `STATION_CONFIG` / `CONFIG_UPDATE` snapshot has been loaded
+ *   (`hasAuthoritativeConfig === true`) and the job is NOT explicitly standalone (`isStandalone !== true`):
+ *   - Every explicitly supplied identifier (`printerId`, `hardwareDeviceId`, `targetDeviceId`, `deviceId`)
+ *     MUST exist in the registry AND resolve to the same registered device; otherwise fail closed (`null`).
+ *   - If a `lane` is requested, the resolved device MUST actually map to that lane in the registry;
+ *     otherwise fail closed (`null`) — even when a stale `printerIp` / `host` is present on the job.
+ *   - Always dispatch to the authoritative registry `host` and `port` (never the job's stale `printerIp` / `port`).
+ * - Direct job-supplied `printerIp` / `host` routing is permitted ONLY when `isStandalone === true`
+ *   or before any authoritative station config snapshot has been received (`hasAuthoritativeConfig === false`).
  */
 export class PrinterRegistry {
-    private byId = new Map<string, PrinterProfile>();
+    private byId = new Map<string, PrinterProfile[]>();
     private byLane = new Map<string, PrinterProfile>();
     private allPrinters: PrinterProfile[] = [];
     private defaultPrinter?: PrinterProfile;
@@ -197,7 +243,7 @@ export class PrinterRegistry {
 
     /**
      * Applies a full or partial station configuration snapshot pushed over the SSE stream.
-     * Reconciles both added and removed printers atomically.
+     * Reconciles both added and removed printers atomically and supports multi-lane devices.
      */
     applyConfigUpdate(payload: StationConfigPayload): PrinterProfile[] {
         const nextList: PrinterProfile[] = [];
@@ -254,25 +300,29 @@ export class PrinterRegistry {
         this.defaultPrinter = undefined;
 
         for (const p of nextList) {
-            if (p.printerId) {
-                this.byId.set(p.printerId, p);
+            for (const id of getProfileIds(p)) {
+                const existing = this.byId.get(id);
+                if (existing) {
+                    if (!existing.includes(p)) {
+                        existing.push(p);
+                    }
+                } else {
+                    this.byId.set(id, [p]);
+                }
             }
-            if (p.hardwareDeviceId) {
-                this.byId.set(p.hardwareDeviceId, p);
-            }
-            if (p.targetDeviceId) {
-                this.byId.set(p.targetDeviceId, p);
-            }
-            if (p.lane) {
-                this.byLane.set(p.lane, p);
+            for (const lane of p.lanes) {
+                this.byLane.set(lane, p);
             }
             if (p.isDefault && !this.defaultPrinter) {
                 this.defaultPrinter = p;
             }
         }
 
-        if (payload.defaultPrinterId && this.byId.has(payload.defaultPrinterId)) {
-            this.defaultPrinter = this.byId.get(payload.defaultPrinterId);
+        if (payload.defaultPrinterId) {
+            const defaultMatches = this.byId.get(payload.defaultPrinterId);
+            if (defaultMatches && defaultMatches.length > 0) {
+                this.defaultPrinter = defaultMatches[0];
+            }
         }
 
         if (!this.defaultPrinter && nextList.length > 0) {
@@ -287,19 +337,48 @@ export class PrinterRegistry {
     }
 
     /**
+     * Resolves every explicitly supplied identifier and ensures ALL supplied IDs exist
+     * and intersect on at least one common registered device profile.
+     */
+    private resolveCommonProfilesByIds(suppliedIds: string[]): PrinterProfile[] | null {
+        if (suppliedIds.length === 0) return [];
+
+        let intersection: PrinterProfile[] | null = null;
+        for (const id of suppliedIds) {
+            const matches = this.byId.get(id);
+            if (!matches || matches.length === 0) {
+                return null;
+            }
+            if (intersection === null) {
+                intersection = [...matches];
+            } else {
+                const matchSet = new Set(matches);
+                intersection = intersection.filter((profile) => matchSet.has(profile));
+                if (intersection.length === 0) {
+                    return null;
+                }
+            }
+        }
+
+        return intersection;
+    }
+
+    /**
      * Resolves the target printer host, port, and protocol for a print job.
-     * Fails closed (returns null) when an explicit printer/device ID or lane is requested
-     * without an explicit job host/IP and is absent from the active registry.
      */
     resolveTarget(hints: JobTargetHints, defaultLane?: string): ResolvedPrinterTarget | null {
         const requestedPrinterId = cleanId(hints.printerId || hints.printer?.printerId || hints.printer?.id);
-        const requestedHardwareDeviceId = cleanId(
-            hints.hardwareDeviceId || hints.deviceId || hints.printer?.hardwareDeviceId || hints.printer?.deviceId,
-        );
+        const requestedHardwareDeviceId = cleanId(hints.hardwareDeviceId || hints.printer?.hardwareDeviceId);
         const requestedTargetDeviceId = cleanId(hints.targetDeviceId || hints.printer?.targetDeviceId);
+        const requestedDeviceId = cleanId(hints.deviceId || hints.printer?.deviceId);
 
-        const lookupIds = [requestedPrinterId, requestedTargetDeviceId, requestedHardwareDeviceId].filter(
-            (v): v is string => Boolean(v),
+        // Preserve every distinct explicitly supplied ID so missing or conflicting IDs always fail closed
+        const suppliedIds = Array.from(
+            new Set(
+                [requestedPrinterId, requestedHardwareDeviceId, requestedTargetDeviceId, requestedDeviceId].filter(
+                    (v): v is string => Boolean(v),
+                ),
+            ),
         );
 
         const requestedLane = normalizeLane(
@@ -314,26 +393,85 @@ export class PrinterRegistry {
                   ? hints.printer.impactMode
                   : undefined;
         const requestedColumns = parseOptionalColumns(hints.columns ?? hints.printer?.columns);
-        const isStandaloneBypass = hints.isStandalone === true || hints.stationId === null;
 
-        // B02: Once an authoritative STATION_CONFIG / CONFIG_UPDATE snapshot has been received,
-        // reject jobs targeting a removed/unknown explicit printer ID or lane EVEN IF the job
-        // carries a stale printerIp/host — unless explicitly flagged standalone (isStandalone: true
-        // or stationId: null).
-        if (this.hasAuthoritativeConfig && !isStandaloneBypass) {
-            if (lookupIds.length > 0) {
-                const knownById = lookupIds.some((id) => this.byId.has(id));
-                if (!knownById) {
+        // Authoritative station mode (B02-R1):
+        // Active whenever a STATION_CONFIG / CONFIG_UPDATE snapshot has been received AND the job
+        // is NOT explicitly flagged standalone (`isStandalone: true`).
+        if (this.hasAuthoritativeConfig && hints.isStandalone !== true) {
+            if (suppliedIds.length > 0) {
+                const commonProfiles = this.resolveCommonProfilesByIds(suppliedIds);
+                if (!commonProfiles || commonProfiles.length === 0) {
                     return null;
                 }
-            } else if (requestedLane) {
-                if (!this.byLane.has(requestedLane)) {
-                    return null;
+
+                let matched: PrinterProfile | undefined;
+                if (requestedLane) {
+                    matched = commonProfiles.find((p) => p.lanes.includes(requestedLane));
+                    if (!matched) {
+                        return null;
+                    }
+                } else {
+                    matched = commonProfiles[0];
                 }
+
+                return {
+                    host: matched.host,
+                    port: matched.port,
+                    protocol: requestedProtocolRaw ? normalizeProtocol(requestedProtocolRaw, matched.protocol) : matched.protocol,
+                    printerId: matched.printerId ?? requestedPrinterId,
+                    hardwareDeviceId: matched.hardwareDeviceId ?? requestedHardwareDeviceId ?? requestedDeviceId,
+                    targetDeviceId: requestedTargetDeviceId ?? matched.targetDeviceId,
+                    lane: requestedLane ?? matched.lane,
+                    printerName: matched.name,
+                    impactMode: requestedImpactMode ?? matched.impactMode,
+                    columns: requestedColumns ?? matched.columns,
+                    source: 'registry_id',
+                };
             }
+
+            if (requestedLane) {
+                const matched = this.byLane.get(requestedLane);
+                if (!matched) {
+                    return null;
+                }
+                return {
+                    host: matched.host,
+                    port: matched.port,
+                    protocol: requestedProtocolRaw ? normalizeProtocol(requestedProtocolRaw, matched.protocol) : matched.protocol,
+                    printerId: matched.printerId,
+                    hardwareDeviceId: matched.hardwareDeviceId,
+                    targetDeviceId: matched.targetDeviceId,
+                    lane: requestedLane,
+                    printerName: matched.name,
+                    impactMode: requestedImpactMode ?? matched.impactMode,
+                    columns: requestedColumns ?? matched.columns,
+                    source: 'registry_lane',
+                };
+            }
+
+            if (this.defaultPrinter) {
+                const p = this.defaultPrinter;
+                return {
+                    host: p.host,
+                    port: p.port,
+                    protocol: requestedProtocolRaw ? normalizeProtocol(requestedProtocolRaw, p.protocol) : p.protocol,
+                    printerId: p.printerId,
+                    hardwareDeviceId: p.hardwareDeviceId,
+                    targetDeviceId: p.targetDeviceId,
+                    lane: p.lane,
+                    printerName: p.name,
+                    impactMode: requestedImpactMode ?? p.impactMode,
+                    columns: requestedColumns ?? p.columns,
+                    source: 'registry_default',
+                };
+            }
+
+            // Authoritative snapshot explicitly has 0 registered printers -> fail closed
+            return null;
         }
 
-        // 1. Explicit per-job host/port/protocol (permitted for standalone devices, pre-config, or verified routes)
+        // Standalone (`isStandalone: true`) or pre-config (`hasAuthoritativeConfig === false`) mode:
+        // Direct job-supplied printerIp / host is allowed.
         const jobHostRaw = (
             hints.printerIp ||
             hints.host ||
@@ -351,7 +489,7 @@ export class PrinterRegistry {
                 port: hints.printerPort ?? hints.port ?? hints.printer?.printerPort ?? hints.printer?.port,
                 protocol: requestedProtocolRaw,
                 printerId: requestedPrinterId,
-                hardwareDeviceId: requestedHardwareDeviceId,
+                hardwareDeviceId: requestedHardwareDeviceId ?? requestedDeviceId,
                 targetDeviceId: requestedTargetDeviceId,
                 lane: requestedLane,
                 name: hints.printer?.name || hints.printer?.label,
@@ -360,89 +498,27 @@ export class PrinterRegistry {
             });
 
             if (parsedJobTarget) {
-                const registryMatch =
-                    lookupIds.map((id) => this.byId.get(id)).find(Boolean) ||
-                    (requestedLane ? this.byLane.get(requestedLane) : undefined);
-
                 return {
                     host: parsedJobTarget.host,
                     port: parsedJobTarget.port,
-                    protocol: requestedProtocolRaw
-                        ? normalizeProtocol(requestedProtocolRaw, 'escpos')
-                        : (registryMatch?.protocol ?? 'escpos'),
-                    printerId: requestedPrinterId ?? registryMatch?.printerId,
-                    hardwareDeviceId: requestedHardwareDeviceId ?? registryMatch?.hardwareDeviceId,
-                    targetDeviceId: requestedTargetDeviceId ?? registryMatch?.targetDeviceId,
-                    lane: parsedJobTarget.lane ?? registryMatch?.lane,
-                    printerName: parsedJobTarget.name ?? registryMatch?.name,
-                    impactMode: requestedImpactMode ?? registryMatch?.impactMode,
-                    columns: requestedColumns ?? registryMatch?.columns,
+                    protocol: requestedProtocolRaw ? normalizeProtocol(requestedProtocolRaw, 'escpos') : 'escpos',
+                    printerId: requestedPrinterId,
+                    hardwareDeviceId: requestedHardwareDeviceId ?? requestedDeviceId,
+                    targetDeviceId: requestedTargetDeviceId,
+                    lane: requestedLane,
+                    printerName: parsedJobTarget.name,
+                    impactMode: requestedImpactMode,
+                    columns: requestedColumns,
                     source: 'job',
                 };
             }
         }
 
-        // 2a. Explicit printer/device ID lookup — FAIL CLOSED if not found in registry
-        if (lookupIds.length > 0) {
-            const matched = lookupIds.map((id) => this.byId.get(id)).find(Boolean);
-            if (!matched) {
-                return null;
-            }
-            return {
-                host: matched.host,
-                port: parsePortValue(hints.printerPort ?? hints.port, matched.port),
-                protocol: requestedProtocolRaw ? normalizeProtocol(requestedProtocolRaw, matched.protocol) : matched.protocol,
-                printerId: matched.printerId ?? requestedPrinterId,
-                hardwareDeviceId: matched.hardwareDeviceId ?? requestedHardwareDeviceId,
-                targetDeviceId: requestedTargetDeviceId ?? matched.targetDeviceId,
-                lane: requestedLane ?? matched.lane,
-                printerName: matched.name,
-                impactMode: requestedImpactMode ?? matched.impactMode,
-                columns: requestedColumns ?? matched.columns,
-                source: 'registry_id',
-            };
+        // Pre-config fallback when no explicit job IP/host was supplied
+        if (suppliedIds.length > 0 || requestedLane) {
+            return null;
         }
 
-        // 2b. Explicit/typed lane lookup — FAIL CLOSED if lane not present in registry
-        if (requestedLane) {
-            const matched = this.byLane.get(requestedLane);
-            if (!matched) {
-                return null;
-            }
-            return {
-                host: matched.host,
-                port: parsePortValue(hints.printerPort ?? hints.port, matched.port),
-                protocol: requestedProtocolRaw ? normalizeProtocol(requestedProtocolRaw, matched.protocol) : matched.protocol,
-                printerId: matched.printerId,
-                hardwareDeviceId: matched.hardwareDeviceId,
-                targetDeviceId: matched.targetDeviceId,
-                lane: matched.lane,
-                printerName: matched.name,
-                impactMode: requestedImpactMode ?? matched.impactMode,
-                columns: requestedColumns ?? matched.columns,
-                source: 'registry_lane',
-            };
-        }
-
-        // 2c. Live station default printer (only when no explicit ID or lane was requested)
-        if (this.defaultPrinter) {
-            const p = this.defaultPrinter;
-            return {
-                host: p.host,
-                port: parsePortValue(hints.printerPort ?? hints.port, p.port),
-                protocol: requestedProtocolRaw ? normalizeProtocol(requestedProtocolRaw, p.protocol) : p.protocol,
-                printerId: p.printerId,
-                hardwareDeviceId: p.hardwareDeviceId,
-                targetDeviceId: p.targetDeviceId,
-                lane: p.lane,
-                printerName: p.name,
-                impactMode: requestedImpactMode ?? p.impactMode,
-                columns: requestedColumns ?? p.columns,
-                source: 'registry_default',
-            };
-        }
-
-        // 3. Optional startup env fallback (PRINTER_IP / PRINTER_PORT)
         if (this.fallbackHost) {
             const fallbackParsed = parsePrinterInput({
                 host: this.fallbackHost,

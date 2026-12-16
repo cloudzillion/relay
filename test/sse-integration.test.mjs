@@ -34,7 +34,7 @@ function waitFor(predicate, label, timeoutMs = 5000) {
     });
 }
 
-test('B01: comment-only SSE server (: ping) keeps idle connection alive without watchdog churn', async (t) => {
+test('B01: comment-only (: ping) and named HEARTBEAT SSE traffic keep idle connection alive without watchdog churn', async (t) => {
     const stationId = crypto.randomUUID();
     const stationKey = 'cz_live_comment_keepalive_secret';
     const connections = [];
@@ -50,9 +50,15 @@ test('B01: comment-only SSE server (: ping) keeps idle connection alive without 
             });
             res.flushHeaders();
             res.write(': ping\n\n');
+            let tick = 0;
             const timer = setInterval(() => {
                 if (!res.writableEnded) {
-                    res.write(': ping\n\n');
+                    tick++;
+                    if (tick % 3 === 0) {
+                        res.write(`event: HEARTBEAT\ndata: ${JSON.stringify({ ts: new Date().toISOString() })}\n\n`);
+                    } else {
+                        res.write(': ping\n\n');
+                    }
                 }
             }, 70);
             pingTimers.push(timer);
@@ -95,13 +101,13 @@ test('B01: comment-only SSE server (: ping) keeps idle connection alive without 
     });
 
     try {
-        await waitFor(() => connections.length >= 1, 'initial comment-only SSE connection');
-        // Wait well past 2x heartbeatWatchdogMs (220ms * 2.5 = 550ms)
-        await new Promise((r) => setTimeout(r, 550));
+        await waitFor(() => connections.length >= 1, 'initial SSE connection');
+        // Wait well past 2.5x heartbeatWatchdogMs with only `: ping` comments + `HEARTBEAT` events
+        await new Promise((r) => setTimeout(r, 560));
         assert.equal(
             connections.length,
             1,
-            'Comment-only `: ping` SSE traffic must keep watchdog reset with zero reconnect churn',
+            'Idle `: ping` and `HEARTBEAT` SSE traffic must keep watchdog reset with zero reconnect churn',
         );
     } finally {
         stopStream();
@@ -118,7 +124,7 @@ test('B01: comment-only SSE server (: ping) keeps idle connection alive without 
     }
 });
 
-test('End-to-end SaaS Multiverse contract: silent watchdog reconnect, heartbeat POST, B02 strict removal, B05 cached ACK replay & retry, B03/N04 camera snapshot, N01 HTTP probe', async (t) => {
+test('N05-R1: production Multiverse wire contract — silent watchdog reconnect, TAG_JOB (TAG_ZPL), B02-R1 authoritative IP override & removal, attemptKey replay/retry, standalone TEST_PRINT, top-level camera snapshot, HTTP LAN_PROBE', async (t) => {
     const STATION_ID = crypto.randomUUID();
     const STATION_KEY = 'cz_live_multiverse_integration_secret';
     const RECEIPT_PRINTER_ID = crypto.randomUUID();
@@ -129,20 +135,25 @@ test('End-to-end SaaS Multiverse contract: silent watchdog reconnect, heartbeat 
 
     const streamConnections = [];
     const acks = [];
-    const heartbeats = [];
     const uploaded = [];
     const receiptPrints = [];
-    const tagPrints = [];
+    const tagPrintsOld = [];
+    const tagPrintsNew = [];
 
     const receiptPrinter = net.createServer((socket) => {
         const chunks = [];
         socket.on('data', (c) => chunks.push(c));
         socket.on('end', () => receiptPrints.push(Buffer.concat(chunks)));
     });
-    const tagPrinter = net.createServer((socket) => {
+    const tagPrinterOld = net.createServer((socket) => {
         const chunks = [];
         socket.on('data', (c) => chunks.push(c));
-        socket.on('end', () => tagPrints.push(Buffer.concat(chunks)));
+        socket.on('end', () => tagPrintsOld.push(Buffer.concat(chunks)));
+    });
+    const tagPrinterNew = net.createServer((socket) => {
+        const chunks = [];
+        socket.on('data', (c) => chunks.push(c));
+        socket.on('end', () => tagPrintsNew.push(Buffer.concat(chunks)));
     });
 
     const httpServer = http.createServer((req, res) => {
@@ -155,7 +166,7 @@ test('End-to-end SaaS Multiverse contract: silent watchdog reconnect, heartbeat 
                 Connection: 'keep-alive',
             });
             res.flushHeaders();
-            // On connection #1 send NO data after headers so true-silence watchdog triggers reconnect #2
+            // On connection #1 send ZERO bytes after headers so true-silence watchdog triggers reconnect #2
             streamConnections.push({ headers: req.headers, res });
             return;
         }
@@ -165,20 +176,6 @@ test('End-to-end SaaS Multiverse contract: silent watchdog reconnect, heartbeat 
             req.on('data', (c) => chunks.push(c));
             req.on('end', () => {
                 acks.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-                res.writeHead(200, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ ok: true }));
-            });
-            return;
-        }
-
-        if (req.method === 'POST' && url.pathname === '/api/v2/stations/heartbeat') {
-            const chunks = [];
-            req.on('data', (c) => chunks.push(c));
-            req.on('end', () => {
-                heartbeats.push({
-                    headers: req.headers,
-                    body: JSON.parse(Buffer.concat(chunks).toString('utf8')),
-                });
                 res.writeHead(200, { 'Content-Type': 'application/json' });
                 res.end(JSON.stringify({ ok: true }));
             });
@@ -217,11 +214,13 @@ test('End-to-end SaaS Multiverse contract: silent watchdog reconnect, heartbeat 
     });
 
     let receiptPort;
-    let tagPort;
+    let tagOldPort;
+    let tagNewPort;
     let httpPort;
     try {
         receiptPort = await listenServer(receiptPrinter);
-        tagPort = await listenServer(tagPrinter);
+        tagOldPort = await listenServer(tagPrinterOld);
+        tagNewPort = await listenServer(tagPrinterNew);
         httpPort = await listenServer(httpServer);
     } catch (err) {
         if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
@@ -242,7 +241,7 @@ test('End-to-end SaaS Multiverse contract: silent watchdog reconnect, heartbeat 
         reconnectIntervalMs: 120,
         maxReconnectIntervalMs: 1000,
         heartbeatWatchdogMs: 250,
-        heartbeatIntervalMs: 120,
+        heartbeatIntervalMs: 30000,
         logLevel: 'error',
         printerTimeoutMs: 2000,
         mediaTimeoutMs: 5000,
@@ -255,7 +254,7 @@ test('End-to-end SaaS Multiverse contract: silent watchdog reconnect, heartbeat 
     });
 
     try {
-        // 1. Wait for watchdog timeout on silent stream #1 to trigger reconnect #2 with full headers
+        // 1. Silent stream #1 triggers watchdog reconnect #2 carrying all 6 x-relay-* headers
         await waitFor(() => streamConnections.length >= 2, 'watchdog-triggered reconnect #2', 4000);
 
         for (const conn of streamConnections.slice(0, 2)) {
@@ -273,12 +272,20 @@ test('End-to-end SaaS Multiverse contract: silent watchdog reconnect, heartbeat 
             activeSse.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
         };
 
-        const keepalive = setInterval(() => sendSse('HEARTBEAT', { ts: Date.now() }), 120);
+        // Keep connection #2 alive with realistic `: ping` + `HEARTBEAT` SSE traffic (no synthetic heartbeatUrl)
+        let keepaliveTick = 0;
+        const keepalive = setInterval(() => {
+            keepaliveTick++;
+            if (keepaliveTick % 2 === 0) {
+                sendSse('HEARTBEAT', { ts: new Date().toISOString() });
+            } else {
+                activeSse.write(': ping\n\n');
+            }
+        }, 100);
 
         try {
-            // 2. Push authoritative STATION_CONFIG with heartbeatUrl + receipt & tag printers
+            // 2. Push authoritative STATION_CONFIG (without synthetic heartbeatUrl)
             sendSse('STATION_CONFIG', {
-                heartbeatUrl: '/api/v2/stations/heartbeat',
                 printers: [
                     {
                         id: RECEIPT_PRINTER_ID,
@@ -294,7 +301,7 @@ test('End-to-end SaaS Multiverse contract: silent watchdog reconnect, heartbeat 
                         hardwareDeviceId: TAG_HW_ID,
                         lane: 'tag',
                         host: '127.0.0.1',
-                        port: tagPort,
+                        port: tagOldPort,
                         protocol: 'escpos',
                         impactMode: true,
                         columns: 40,
@@ -302,40 +309,76 @@ test('End-to-end SaaS Multiverse contract: silent watchdog reconnect, heartbeat 
                 ],
             });
 
-            const hb = await waitFor(() => heartbeats[0], 'client heartbeat POST', 3000);
-            assert.equal(hb.headers['x-station-key'], STATION_KEY);
-            assert.equal(hb.body.stationId, STATION_ID);
-            assert.equal(hb.body.hasFfmpeg, false);
-
-            // 3. B05: TAG_ZPL initial attempt -> redeliver same attemptKey (cached ACK replay, NO re-print) -> new attemptKey (manual retry, prints again)
+            // 3. Production Multiverse TAG_JOB (`jobType: 'TAG_ZPL'`, `printerId`, timestamp-style `attemptKey`)
+            // + B05 cached ACK replay (forwarding attemptKey) + manual retry with new timestamp attemptKey
             const tagJobId = crypto.randomUUID();
             const pieceId = crypto.randomUUID();
+            const attempt1 = '2026-12-16T12:00:00.000Z';
+            const attempt2 = '2026-12-16T12:01:00.000Z';
             const tagPayload = {
                 jobId: tagJobId,
-                attemptKey: 'attempt-1',
+                jobType: 'TAG_ZPL',
+                attemptKey: attempt1,
                 stationId: STATION_ID,
                 pieceId,
-                hardwareDeviceId: TAG_HW_ID,
+                printerId: TAG_PRINTER_ID,
                 rawBase64: Buffer.from('TAG-OK\n', 'ascii').toString('base64'),
             };
 
-            sendSse('TAG_ZPL', tagPayload);
-            await waitFor(() => acks.filter((a) => a.jobId === tagJobId).length >= 1, 'initial TAG_ZPL ack');
-            assert.equal(tagPrints.length, 1);
+            sendSse('TAG_JOB', tagPayload);
+            await waitFor(() => acks.filter((a) => a.jobId === tagJobId).length >= 1, 'initial TAG_JOB ack');
+            assert.equal(tagPrintsOld.length, 1);
             assert.equal(acks.find((a) => a.jobId === tagJobId).pieceId, pieceId);
+            assert.equal(acks.find((a) => a.jobId === tagJobId).attemptKey, attempt1);
             assert.equal('pieceIds' in acks.find((a) => a.jobId === tagJobId), false);
 
-            // Redeliver exact same jobId:attemptKey -> replays cached terminal ACK without printing again
-            sendSse('TAG_ZPL', tagPayload);
-            await waitFor(() => acks.filter((a) => a.jobId === tagJobId).length >= 2, 'replayed cached TAG_ZPL ack');
-            assert.equal(tagPrints.length, 1, 'Lost-ACK redelivery must NOT double-print physical tag');
+            // Lost-ACK redelivery with identical attemptKey replays cached ACK WITHOUT re-printing
+            sendSse('TAG_JOB', tagPayload);
+            await waitFor(() => acks.filter((a) => a.jobId === tagJobId).length >= 2, 'cached TAG_JOB replay ack');
+            assert.equal(tagPrintsOld.length, 1);
+            assert.equal(acks.filter((a) => a.jobId === tagJobId)[1].attemptKey, attempt1);
 
-            // Dispatch manual retry with new attemptKey -> executes normally
-            sendSse('TAG_ZPL', { ...tagPayload, attemptKey: 'attempt-2' });
-            await waitFor(() => acks.filter((a) => a.jobId === tagJobId).length >= 3, 'manual retry TAG_ZPL ack');
-            assert.equal(tagPrints.length, 2, 'New attemptKey must execute physical retry');
+            // 4. B02-R1: Update tag printer port via CONFIG_UPDATE -> manual retry carrying OLD stale printerPort MUST route to NEW registry port!
+            sendSse('CONFIG_UPDATE', {
+                printers: [
+                    {
+                        id: RECEIPT_PRINTER_ID,
+                        hardwareDeviceId: RECEIPT_HW_ID,
+                        lane: 'receipt',
+                        host: '127.0.0.1',
+                        port: receiptPort,
+                        protocol: 'starprnt',
+                        isDefault: true,
+                    },
+                    {
+                        id: TAG_PRINTER_ID,
+                        hardwareDeviceId: TAG_HW_ID,
+                        lane: 'tag',
+                        host: '127.0.0.1',
+                        port: tagNewPort,
+                        protocol: 'escpos',
+                        impactMode: true,
+                        columns: 40,
+                    },
+                ],
+            });
+            await new Promise((r) => setTimeout(r, 40));
 
-            // 4. B02: Remove tag printer via CONFIG_UPDATE -> subsequent job carrying stale printerIp STILL fails closed with PRINTER_NOT_FOUND
+            sendSse('TAG_JOB', {
+                ...tagPayload,
+                attemptKey: attempt2,
+                printerIp: '127.0.0.1',
+                printerPort: tagOldPort, // Stale port from before CONFIG_UPDATE!
+            });
+            await waitFor(() => acks.filter((a) => a.jobId === tagJobId).length >= 3, 'manual retry TAG_JOB ack');
+            const retryAck = acks.filter((a) => a.jobId === tagJobId)[2];
+            assert.equal(retryAck.status, 'PRINTED');
+            assert.equal(retryAck.attemptKey, attempt2);
+            assert.equal(retryAck.targetPort, tagNewPort);
+            assert.equal(tagPrintsOld.length, 1, 'Stale job port must NOT be dialed after CONFIG_UPDATE');
+            assert.equal(tagPrintsNew.length, 1, 'Authoritative updated registry port MUST receive print');
+
+            // 5. B02-R1: Remove tag printer via CONFIG_UPDATE -> subsequent job carrying stale printerIp/port fails closed (PRINTER_NOT_FOUND)
             sendSse('CONFIG_UPDATE', {
                 printers: [
                     {
@@ -352,33 +395,36 @@ test('End-to-end SaaS Multiverse contract: silent watchdog reconnect, heartbeat 
             await new Promise((r) => setTimeout(r, 40));
 
             const removedJobId = crypto.randomUUID();
-            sendSse('TAG_ZPL', {
+            sendSse('TAG_JOB', {
                 jobId: removedJobId,
-                attemptKey: 'attempt-1',
+                jobType: 'TAG_ZPL',
+                attemptKey: '2026-12-16T12:02:00.000Z',
                 stationId: STATION_ID,
                 pieceId: crypto.randomUUID(),
-                hardwareDeviceId: TAG_HW_ID,
+                printerId: TAG_PRINTER_ID,
+                hardwareDeviceId: RECEIPT_HW_ID, // Removed printerId paired with valid receipt hardwareDeviceId
                 printerIp: '127.0.0.1',
-                printerPort: tagPort,
-                rawBase64: Buffer.from('STALE-IP-MUST-FAIL\n', 'ascii').toString('base64'),
+                printerPort: tagNewPort,
+                rawBase64: Buffer.from('MUST-FAIL\n', 'ascii').toString('base64'),
             });
             const ackRemoved = await waitFor(
                 () => acks.find((a) => a.jobId === removedJobId),
-                'B02 removed printer fail-closed ack',
+                'B02-R1 removed/conflicting printer fail-closed ack',
             );
             assert.equal(ackRemoved.status, 'FAILED');
             assert.equal(ackRemoved.errorCode, 'PRINTER_NOT_FOUND');
-            assert.equal(tagPrints.length, 2, 'Removed printer must not be printed to even with stale job IP');
-            assert.equal(receiptPrints.length, 0, 'Removed printer must not fall back to default receipt printer');
+            assert.equal(ackRemoved.attemptKey, '2026-12-16T12:02:00.000Z');
+            assert.equal(tagPrintsNew.length, 1);
+            assert.equal(receiptPrints.length, 0);
 
-            // 5. Standalone TEST_PRINT (isStandalone: true + stationId: null + explicit printerIp) succeeds cleanly
+            // 6. Standalone TEST_PRINT with explicit `isStandalone: true` succeeds cleanly and strips stray pieceId
             const standaloneJobId = crypto.randomUUID();
             sendSse('TEST_PRINT', {
                 jobId: standaloneJobId,
-                attemptKey: 'attempt-1',
+                attemptKey: '2026-12-16T12:03:00.000Z',
                 isStandalone: true,
                 stationId: null,
-                pieceId: crypto.randomUUID(), // stray pieceId must be stripped
+                pieceId: crypto.randomUUID(),
                 targetDeviceId: STANDALONE_DEVICE_ID,
                 printerIp: '127.0.0.1',
                 printerPort: receiptPort,
@@ -389,45 +435,47 @@ test('End-to-end SaaS Multiverse contract: silent watchdog reconnect, heartbeat 
                 'standalone TEST_PRINT ack',
             );
             assert.equal(ackStandalone.status, 'PRINTED');
+            assert.equal(ackStandalone.attemptKey, '2026-12-16T12:03:00.000Z');
             assert.equal(ackStandalone.targetDeviceId, STANDALONE_DEVICE_ID);
             assert.equal('pieceId' in ackStandalone, false);
             assert.equal('pieceIds' in ackStandalone, false);
             assert.equal(receiptPrints.length, 1);
 
-            // 6. B03/N04: Multiverse CAMERA_SNAPSHOT with context_metadata (mediaAssetId, expectedMimeType, maxSizeBytes, expiresAt)
+            // 7. Production Multiverse CAMERA_SNAPSHOT with TOP-LEVEL camera metadata fields
             const snapJobId = crypto.randomUUID();
             const mediaAssetId = crypto.randomUUID();
+            const storageKey = `tenants/t1/snaps/${mediaAssetId}.jpg`;
             sendSse('CAMERA_SNAPSHOT', {
                 jobId: snapJobId,
-                attemptKey: 'attempt-1',
+                attemptKey: '2026-12-16T12:04:00.000Z',
                 snapshotUrl: `${baseUrl}/cam/live.jpg`,
                 uploadUrl: `${baseUrl}/storage/snaps/${mediaAssetId}.jpg`,
-                context_metadata: {
-                    storageKey: `tenants/t1/snaps/${mediaAssetId}.jpg`,
-                    mediaAssetId,
-                    expectedMimeType: 'image/jpeg',
-                    maxSizeBytes: 5_242_880,
-                    expiresAt: new Date(Date.now() + 60_000).toISOString(),
-                },
+                storageKey,
+                mediaAssetId,
+                expectedMimeType: 'image/jpeg',
+                maxSizeBytes: 5_242_880,
+                expiresAt: new Date(Date.now() + 60_000).toISOString(),
             });
             const ackSnap = await waitFor(() => acks.find((a) => a.jobId === snapJobId), 'CAMERA_SNAPSHOT ack');
             assert.equal(ackSnap.status, 'COMPLETED');
-            assert.equal(ackSnap.storageKey, `tenants/t1/snaps/${mediaAssetId}.jpg`);
+            assert.equal(ackSnap.attemptKey, '2026-12-16T12:04:00.000Z');
+            assert.equal(ackSnap.storageKey, storageKey);
             assert.equal(ackSnap.mediaAssetId, mediaAssetId);
             assert.equal(ackSnap.contentType, 'image/jpeg');
             assert.equal(uploaded.length, 1);
             assert.equal(uploaded[0].contentType, 'image/jpeg');
 
-            // 7. N01: LAN_PROBE with protocol:'http' + host + port + path (no pre-built url)
+            // 8. N01: LAN_PROBE with protocol:'http' + host + port + path (no pre-built url)
             const probeJobId = crypto.randomUUID();
             sendSse('LAN_PROBE', {
                 jobId: probeJobId,
-                attemptKey: 'attempt-1',
+                attemptKey: '2026-12-16T12:05:00.000Z',
                 targets: [{ protocol: 'http', host: '127.0.0.1', port: httpPort, path: '/cam/health' }],
             });
-            const ackProbe = await waitFor(() => acks.find((a) => a.jobId === probeJobId), 'N01 HTTP LAN_PROBE ack');
+            const ackProbe = await waitFor(() => acks.find((a) => a.jobId === probeJobId), 'HTTP LAN_PROBE ack');
             assert.equal(ackProbe.status, 'COMPLETED');
             assert.equal(ackProbe.success, true);
+            assert.equal(ackProbe.attemptKey, '2026-12-16T12:05:00.000Z');
             assert.equal(ackProbe.probeResults[0].protocol, 'http');
             assert.equal(ackProbe.probeResults[0].reachable, true);
             assert.equal(ackProbe.probeResults[0].statusCode, 200);
@@ -445,7 +493,8 @@ test('End-to-end SaaS Multiverse contract: silent watchdog reconnect, heartbeat 
         }
         await new Promise((r) => setTimeout(r, 80));
         receiptPrinter.close();
-        tagPrinter.close();
+        tagPrinterOld.close();
+        tagPrinterNew.close();
         httpServer.close();
     }
 });

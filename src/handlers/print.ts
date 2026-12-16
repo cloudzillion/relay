@@ -110,16 +110,22 @@ export async function handlePrintJob(
         data.hardwareDeviceId || data.deviceId || data.printer?.hardwareDeviceId || data.printer?.deviceId,
     );
     const requestedTargetDeviceId = cleanStr(data.targetDeviceId || data.printer?.targetDeviceId);
+    const requestedDeviceId = cleanStr(data.deviceId || data.printer?.deviceId);
     const label = data.tagBarcode || data.orderNumber || jobId || pieceId || eventType;
     const garmentInfo = data.garmentLabel || data.garmentType ? ` (${data.garmentLabel || data.garmentType})` : '';
 
-    // 1. Resolve target printer dynamically (fail-closed when explicit printer/device ID or lane is missing)
+    // 1. Resolve target printer dynamically (strict authoritative registry enforcement unless isStandalone: true)
     const defaultLane = inferDefaultLane(eventType);
     const explicitLane = (data.lane || data.role || data.printer?.lane || data.printer?.role || defaultLane || '')
         .trim()
         .toLowerCase();
     const requestedSelector =
-        requestedPrinterId || requestedTargetDeviceId || requestedHardwareDeviceId || explicitLane || undefined;
+        requestedPrinterId ||
+        requestedTargetDeviceId ||
+        requestedHardwareDeviceId ||
+        requestedDeviceId ||
+        explicitLane ||
+        undefined;
 
     const target = ctx.registry.resolveTarget(
         {

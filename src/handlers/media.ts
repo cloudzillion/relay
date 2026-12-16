@@ -84,6 +84,67 @@ const DEFAULT_CLIP_DURATION_SEC = 15;
 export const MAX_CLIP_CAPTURE_SEC = 120; // Per SaaS relay-camera.ts clip capture duration ceiling (1..120s)
 export const MAX_CLIP_LIFECYCLE_SEC = 180; // Total live-only capture + upload deadline ceiling (180s)
 
+class PayloadTooLargeError extends Error {
+    readonly code = 'PAYLOAD_TOO_LARGE';
+    readonly bytesRead: number;
+    readonly maxSizeBytes: number;
+
+    constructor(bytesRead: number, maxSizeBytes: number) {
+        super(`Fetched payload (${bytesRead} bytes) exceeds maxSizeBytes (${maxSizeBytes}).`);
+        this.name = 'PayloadTooLargeError';
+        this.bytesRead = bytesRead;
+        this.maxSizeBytes = maxSizeBytes;
+    }
+}
+
+async function readResponseBufferWithLimit(
+    res: Response,
+    maxSizeBytes: number | undefined,
+    controller: AbortController,
+): Promise<Buffer> {
+    if (maxSizeBytes !== undefined) {
+        const contentLengthHeader = res.headers.get('content-length');
+        if (contentLengthHeader !== null) {
+            const declaredLength = Number(contentLengthHeader.trim());
+            if (Number.isFinite(declaredLength) && declaredLength > maxSizeBytes) {
+                await res.body?.cancel().catch(() => undefined);
+                controller.abort();
+                throw new PayloadTooLargeError(Math.floor(declaredLength), maxSizeBytes);
+            }
+        }
+    }
+
+    if (res.body && typeof res.body.getReader === 'function') {
+        const reader = res.body.getReader();
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        try {
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (!value || value.byteLength === 0) continue;
+                totalBytes += value.byteLength;
+                if (maxSizeBytes !== undefined && totalBytes > maxSizeBytes) {
+                    await reader.cancel().catch(() => undefined);
+                    controller.abort();
+                    throw new PayloadTooLargeError(totalBytes, maxSizeBytes);
+                }
+                chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+            }
+        } finally {
+            reader.releaseLock();
+        }
+        return Buffer.concat(chunks, totalBytes);
+    }
+
+    const arrayBuf = await res.arrayBuffer();
+    const buf = Buffer.from(arrayBuf);
+    if (maxSizeBytes !== undefined && buf.length > maxSizeBytes) {
+        throw new PayloadTooLargeError(buf.length, maxSizeBytes);
+    }
+    return buf;
+}
+
 function cleanStr(value: unknown): string | undefined {
     if (typeof value !== 'string') return undefined;
     const trimmed = value.trim();
@@ -454,6 +515,7 @@ async function executeHttpAssetJob(
         controller.abort();
     }, fetchTimeoutMs);
 
+    let httpStatus: number | undefined;
     try {
         let res: Response;
         let payloadBuffer: Buffer;
@@ -466,10 +528,30 @@ async function executeHttpAssetJob(
                 body: method !== 'GET' && method !== 'HEAD' ? data.body : undefined,
                 signal: controller.signal,
             });
+            httpStatus = res.status;
             responseContentType = res.headers.get('content-type')?.split(';')[0]?.trim();
-            // Keep AbortController active across the entire response body read (B03 / N04)
-            const arrayBuf = await res.arrayBuffer();
-            payloadBuffer = Buffer.from(arrayBuf);
+
+            if (!res.ok) {
+                await res.body?.cancel().catch(() => undefined);
+                const errMsg = `Local LAN endpoint ${urlCheck.redactedUrl} returned HTTP ${res.status}.`;
+                logger.error(`✗ ${eventType} [${jobId || 'adhoc'}] ${errMsg}`);
+                return {
+                    jobId,
+                    capability,
+                    ...mediaMeta,
+                    targetHost,
+                    targetPort,
+                    httpStatus: res.status,
+                    status: 'FAILED',
+                    success: false,
+                    errorCode: `HTTP_${res.status}`,
+                    error: errMsg,
+                    latencyMs: Date.now() - startMs,
+                };
+            }
+
+            // Keep AbortController active across incremental stream read & abort immediately if > maxSizeBytes (B03 / N04-R2)
+            payloadBuffer = await readResponseBufferWithLimit(res, meta.maxSizeBytes, controller);
         } finally {
             clearTimeout(timer);
         }
@@ -478,43 +560,6 @@ async function executeHttpAssetJob(
             meta.expectedMimeType ||
             cleanStr(data.contentType) ||
             (eventType === 'CAMERA_SNAPSHOT' ? 'image/jpeg' : responseContentType || 'application/octet-stream');
-
-        if (!res.ok) {
-            const errMsg = `Local LAN endpoint ${urlCheck.redactedUrl} returned HTTP ${res.status}.`;
-            logger.error(`✗ ${eventType} [${jobId || 'adhoc'}] ${errMsg}`);
-            return {
-                jobId,
-                capability,
-                ...mediaMeta,
-                targetHost,
-                targetPort,
-                httpStatus: res.status,
-                status: 'FAILED',
-                success: false,
-                errorCode: `HTTP_${res.status}`,
-                error: errMsg,
-                latencyMs: Date.now() - startMs,
-            };
-        }
-
-        // Validate maxSizeBytes if provided by SaaS
-        if (meta.maxSizeBytes !== undefined && payloadBuffer.length > meta.maxSizeBytes) {
-            const errMsg = `Fetched payload (${payloadBuffer.length} bytes) exceeds maxSizeBytes (${meta.maxSizeBytes}).`;
-            logger.error(`✗ ${eventType} [${jobId || 'adhoc'}] ${errMsg}`);
-            return {
-                jobId,
-                capability,
-                ...mediaMeta,
-                targetHost,
-                targetPort,
-                httpStatus: res.status,
-                status: 'FAILED',
-                success: false,
-                errorCode: 'PAYLOAD_TOO_LARGE',
-                error: errMsg,
-                latencyMs: Date.now() - startMs,
-            };
-        }
 
         // Validate image magic bytes (JPEG/PNG/WEBP) & reject HTML/non-image bodies when expecting image/*
         if (
@@ -589,6 +634,24 @@ async function executeHttpAssetJob(
                 };
             }
 
+            if (meta.expiresAtMs !== undefined && Date.now() >= meta.expiresAtMs) {
+                const errMsg = `${eventType} deadline (expires_at) elapsed before completion.`;
+                logger.warn(`✗ ${eventType} [${jobId || 'adhoc'}] ${errMsg}`);
+                return {
+                    jobId,
+                    capability,
+                    ...mediaMeta,
+                    targetHost,
+                    targetPort,
+                    httpStatus: res.status,
+                    status: 'FAILED',
+                    success: false,
+                    errorCode: 'JOB_EXPIRED',
+                    error: errMsg,
+                    latencyMs: Date.now() - startMs,
+                };
+            }
+
             const latencyMs = Date.now() - startMs;
             logger.info(
                 `✓ ${eventType} [${jobId || 'adhoc'}] uploaded ${uploadResult.bytesUploaded} bytes (${resolvedContentType}) to object storage in ${latencyMs}ms`,
@@ -636,6 +699,22 @@ async function executeHttpAssetJob(
     } catch (err: unknown) {
         clearTimeout(timer);
         const latencyMs = Date.now() - startMs;
+        if (err instanceof PayloadTooLargeError) {
+            logger.error(`✗ ${eventType} [${jobId || 'adhoc'}] ${err.message}`);
+            return {
+                jobId,
+                capability,
+                ...mediaMeta,
+                targetHost,
+                targetPort,
+                httpStatus,
+                status: 'FAILED',
+                success: false,
+                errorCode: 'PAYLOAD_TOO_LARGE',
+                error: err.message,
+                latencyMs,
+            };
+        }
         if (timedOutByDeadline || (meta.expiresAtMs !== undefined && Date.now() >= meta.expiresAtMs)) {
             const error = `${eventType} aborted because deadline (expires_at) elapsed during response read.`;
             logger.warn(`✗ ${eventType} [${jobId || 'adhoc'}] ${error}`);
@@ -858,7 +937,8 @@ async function executeCameraClipJob(raw: Record<string, unknown>, ctx: RelayJobC
 
     try {
         const captureStartMs = Date.now();
-        await runFfmpeg(args, captureTimeoutMs);
+        const ffmpegRunner = ctx.runFfmpeg ?? runFfmpeg;
+        await ffmpegRunner(args, captureTimeoutMs);
         const durationMs = Date.now() - captureStartMs;
 
         const fileBuffer = await fs.promises.readFile(tempFilePath);
@@ -914,7 +994,8 @@ async function executeCameraClipJob(raw: Record<string, unknown>, ctx: RelayJobC
         }
 
         const resolvedContentType = meta.expectedMimeType || cleanStr(data.contentType) || 'video/mp4';
-        const uploadTimeoutMs = Math.min(Math.max(30000, captureTimeoutMs), Math.max(1000, remainingForUpload));
+        // N04-R1: Clamp strictly to remaining milliseconds (>= 1ms) so upload never overruns expiresAt
+        const uploadTimeoutMs = Math.min(Math.max(30000, captureTimeoutMs), Math.max(1, remainingForUpload));
 
         const uploadResult = await uploadToPresignedUrl(
             data.uploadUrl,
@@ -941,6 +1022,23 @@ async function executeCameraClipJob(raw: Record<string, unknown>, ctx: RelayJobC
             };
         }
 
+        if (Date.now() >= lifecycleDeadlineMs || (meta.expiresAtMs !== undefined && Date.now() >= meta.expiresAtMs)) {
+            const error = 'CAMERA_CLIP deadline (expires_at) elapsed before completion.';
+            logger.warn(`✗ CAMERA_CLIP [${jobId || 'adhoc'}] ${error}`);
+            return {
+                jobId,
+                capability,
+                ...mediaMeta,
+                targetHost,
+                targetPort,
+                status: 'FAILED',
+                success: false,
+                errorCode: 'JOB_EXPIRED',
+                error,
+                latencyMs: Date.now() - startMs,
+            };
+        }
+
         const latencyMs = Date.now() - startMs;
         logger.info(
             `✓ CAMERA_CLIP [${jobId || 'adhoc'}] captured & uploaded ${uploadResult.bytesUploaded} bytes (${resolvedContentType}) to object storage in ${latencyMs}ms`,
@@ -960,7 +1058,7 @@ async function executeCameraClipJob(raw: Record<string, unknown>, ctx: RelayJobC
         };
     } catch (err: unknown) {
         const errorCode =
-            meta.expiresAtMs !== undefined && Date.now() >= meta.expiresAtMs
+            Date.now() >= lifecycleDeadlineMs || (meta.expiresAtMs !== undefined && Date.now() >= meta.expiresAtMs)
                 ? 'JOB_EXPIRED'
                 : extractErrorCode(err, 'FFMPEG_ERROR');
         const error = redactTextCredentials(err instanceof Error ? err.message : String(err));

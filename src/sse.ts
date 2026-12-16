@@ -304,6 +304,13 @@ export function startRelayStream(config: RelayConfig): () => void {
 
         const data = rawPayload as Record<string, unknown>;
         const jobId = typeof data.jobId === 'string' && data.jobId.trim() ? data.jobId.trim() : undefined;
+        const rawAttemptKey = data.attemptKey ?? data.attempt_key;
+        const attemptKey =
+            typeof rawAttemptKey === 'string' && rawAttemptKey.trim().length > 0
+                ? rawAttemptKey.trim()
+                : typeof rawAttemptKey === 'number' && Number.isFinite(rawAttemptKey)
+                  ? String(rawAttemptKey)
+                  : undefined;
         const dedupeKey = buildAttemptDedupeKey(data);
 
         if (dedupeKey) {
@@ -342,6 +349,7 @@ export function startRelayStream(config: RelayConfig): () => void {
 
                 ack = {
                     jobId,
+                    attemptKey,
                     pieceId,
                     capability: capabilityForEvent(eventType),
                     storageKey: mediaMeta?.storageKey,
@@ -351,6 +359,10 @@ export function startRelayStream(config: RelayConfig): () => void {
                     errorCode: 'HANDLER_EXCEPTION',
                     error: message,
                 };
+            }
+
+            if (attemptKey && ack.attemptKey === undefined) {
+                ack = { ...ack, attemptKey };
             }
 
             const delivered = await sendAck(config, ack);

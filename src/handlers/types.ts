@@ -9,6 +9,7 @@ export type RelayJobContext = {
     registry: PrinterRegistry;
     printerQueue: PrinterQueueManager;
     mediaQueue: BoundedAsyncQueue;
+    runFfmpeg?: (args: string[], timeoutMs: number) => Promise<void>;
 };
 
 export type JobEventType =
